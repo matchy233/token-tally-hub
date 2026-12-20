@@ -1,0 +1,1115 @@
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { QuotaHistoryStore } from "paseo-token-tally/quota";
+import {
+  parseUtcHourBucketMs,
+  type ActivityBucket,
+  type ActivityKind,
+  type DashboardPayload,
+  type IngestPayload,
+  type IngestResponse,
+  type LeaseResponse,
+  type MachineSummary,
+  type ParsedDashboardQuery,
+  type ParsedLeaseRequest,
+  type ParsedWidgetQuery,
+  type ProviderSource,
+  type QuotaHistoryInput,
+  type QuotaHistoryOutput,
+  type UsageBucket,
+  type UsageProject,
+  type UsageProvider,
+  type UsageResolution,
+  type UsageSummary,
+  type WidgetDailyPoint,
+  type WidgetPayload,
+  type WidgetPeriodTotals,
+  type WidgetProviderShare,
+} from "@token-tally/protocol";
+import {
+  formatBucketInTimeZone,
+  resolveRangeWindow,
+  shiftLocalDayStartMs,
+  startOfLocalDayMs,
+} from "./timezone.js";
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+const HOUR_MS = 60 * 60 * 1000;
+
+export interface HubStoreOptions {
+  readonly dbPath: string;
+  readonly retentionDays?: number;
+  readonly machineOnlineWindowMs?: number;
+}
+
+interface RawUsageRow {
+  machine_id: string;
+  provider: UsageProvider;
+  bucket_utc: string;
+  bucket_ms: number;
+  model: string;
+  project: string;
+  agent: string;
+  uncached_input_tokens: number;
+  cached_input_tokens: number;
+  cache_creation_tokens: number;
+  output_tokens: number;
+  reasoning_tokens: number;
+  cost_usd: number;
+  cost_input: number;
+  cost_cache_read: number;
+  cost_cache_write: number;
+  cost_output: number;
+  cache_savings_usd: number;
+  records: number;
+  unpriced_records: number;
+  unpriced_tokens: number;
+}
+
+interface RawActivityRow {
+  machine_id: string;
+  provider: UsageProvider;
+  bucket_utc: string;
+  bucket_ms: number;
+  project: string;
+  agent: string;
+  kind: ActivityKind;
+  namespace: string;
+  name: string;
+  calls: number;
+  errors: number;
+  duration_ms: number;
+}
+
+interface RawSourceRow {
+  machine_id: string;
+  provider: UsageProvider;
+  source_id: string;
+  store_id: string | null;
+  account_id: string | null;
+  status: "ok" | "missing" | "failed";
+  sessions: number;
+  scanned_files: number;
+  message: string | null;
+  updated_at_ms: number;
+}
+
+function emptyPeriodTotals(): WidgetPeriodTotals {
+  return {
+    costUsd: 0,
+    totalTokens: 0,
+    uncachedInputTokens: 0,
+    cachedInputTokens: 0,
+    cacheCreationTokens: 0,
+    outputTokens: 0,
+    reasoningTokens: 0,
+    cacheSavingsUsd: 0,
+    records: 0,
+  };
+}
+
+function rowTotalTokens(row: RawUsageRow): number {
+  return (
+    row.uncached_input_tokens +
+    row.cached_input_tokens +
+    row.cache_creation_tokens +
+    row.output_tokens
+  );
+}
+
+function addRowToPeriod(target: WidgetPeriodTotals, row: RawUsageRow): WidgetPeriodTotals {
+  return {
+    costUsd: target.costUsd + row.cost_usd,
+    totalTokens: target.totalTokens + rowTotalTokens(row),
+    uncachedInputTokens: target.uncachedInputTokens + row.uncached_input_tokens,
+    cachedInputTokens: target.cachedInputTokens + row.cached_input_tokens,
+    cacheCreationTokens: target.cacheCreationTokens + row.cache_creation_tokens,
+    outputTokens: target.outputTokens + row.output_tokens,
+    reasoningTokens: target.reasoningTokens + row.reasoning_tokens,
+    cacheSavingsUsd: target.cacheSavingsUsd + row.cache_savings_usd,
+    records: target.records + row.records,
+  };
+}
+
+export class HubStore {
+  private readonly db: DatabaseSync;
+  private readonly quotaStore: QuotaHistoryStore;
+  private readonly retentionDays: number;
+  private readonly machineOnlineWindowMs: number;
+
+  constructor(options: HubStoreOptions) {
+    this.retentionDays = options.retentionDays ?? 180;
+    this.machineOnlineWindowMs = options.machineOnlineWindowMs ?? 15 * 60 * 1000;
+    if (options.dbPath !== ":memory:") {
+      NodeFS.mkdirSync(NodePath.dirname(options.dbPath), { recursive: true });
+    }
+    this.db = new DatabaseSync(options.dbPath);
+    this.db.exec(`
+      PRAGMA journal_mode = WAL;
+      PRAGMA synchronous = NORMAL;
+      PRAGMA foreign_keys = ON;
+
+      CREATE TABLE IF NOT EXISTS machines (
+        machine_id TEXT PRIMARY KEY,
+        machine_name TEXT NOT NULL,
+        platform TEXT,
+        agent_version TEXT,
+        reported_time_zone TEXT,
+        last_seen_ms INTEGER NOT NULL,
+        last_seq INTEGER NOT NULL DEFAULT 0
+      );
+
+      CREATE TABLE IF NOT EXISTS machine_sources (
+        machine_id TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        source_id TEXT NOT NULL,
+        store_id TEXT,
+        account_id TEXT,
+        status TEXT NOT NULL,
+        sessions INTEGER NOT NULL DEFAULT 0,
+        scanned_files INTEGER NOT NULL DEFAULT 0,
+        message TEXT,
+        updated_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (machine_id, provider, source_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_machine_sources_store
+        ON machine_sources (provider, store_id);
+      CREATE INDEX IF NOT EXISTS idx_machine_sources_account
+        ON machine_sources (provider, account_id);
+
+      CREATE TABLE IF NOT EXISTS machine_projects (
+        machine_id TEXT NOT NULL,
+        project_key TEXT NOT NULL,
+        name TEXT NOT NULL,
+        root TEXT,
+        remote TEXT,
+        sessions INTEGER NOT NULL DEFAULT 0,
+        updated_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (machine_id, project_key)
+      );
+
+      CREATE TABLE IF NOT EXISTS usage_buckets (
+        machine_id TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        bucket_utc TEXT NOT NULL,
+        bucket_ms INTEGER NOT NULL,
+        model TEXT NOT NULL,
+        project TEXT NOT NULL DEFAULT '',
+        agent TEXT NOT NULL DEFAULT '',
+        uncached_input_tokens INTEGER NOT NULL,
+        cached_input_tokens INTEGER NOT NULL,
+        cache_creation_tokens INTEGER NOT NULL,
+        output_tokens INTEGER NOT NULL,
+        reasoning_tokens INTEGER NOT NULL,
+        cost_usd REAL NOT NULL,
+        cost_input REAL NOT NULL,
+        cost_cache_read REAL NOT NULL,
+        cost_cache_write REAL NOT NULL,
+        cost_output REAL NOT NULL,
+        cache_savings_usd REAL NOT NULL,
+        records INTEGER NOT NULL,
+        unpriced_records INTEGER NOT NULL,
+        unpriced_tokens INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (machine_id, provider, bucket_utc, model, project, agent)
+      );
+      CREATE INDEX IF NOT EXISTS idx_usage_buckets_range
+        ON usage_buckets (machine_id, provider, bucket_ms);
+      CREATE INDEX IF NOT EXISTS idx_usage_buckets_time
+        ON usage_buckets (bucket_ms, provider);
+
+      CREATE TABLE IF NOT EXISTS activity_buckets (
+        machine_id TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        bucket_utc TEXT NOT NULL,
+        bucket_ms INTEGER NOT NULL,
+        project TEXT NOT NULL DEFAULT '',
+        agent TEXT NOT NULL DEFAULT '',
+        kind TEXT NOT NULL,
+        namespace TEXT NOT NULL DEFAULT '',
+        name TEXT NOT NULL,
+        calls INTEGER NOT NULL,
+        errors INTEGER NOT NULL,
+        duration_ms INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (machine_id, provider, bucket_utc, project, agent, kind, namespace, name)
+      );
+      CREATE INDEX IF NOT EXISTS idx_activity_buckets_range
+        ON activity_buckets (machine_id, provider, bucket_ms);
+      CREATE INDEX IF NOT EXISTS idx_activity_buckets_time
+        ON activity_buckets (bucket_ms, provider);
+
+      CREATE TABLE IF NOT EXISTS poll_leases (
+        provider TEXT NOT NULL,
+        account_key TEXT NOT NULL,
+        holder_machine_id TEXT NOT NULL,
+        expires_at_ms INTEGER NOT NULL,
+        updated_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (provider, account_key)
+      );
+    `);
+
+    this.quotaStore = new QuotaHistoryStore({ db: this.db, ownsDb: false }, this.retentionDays);
+  }
+
+  close(): void {
+    this.quotaStore.close();
+    this.db.close();
+  }
+
+  countMachines(): number {
+    const row = this.db.prepare(`SELECT COUNT(*) AS cnt FROM machines`).get() as { cnt: number };
+    return Number(row.cnt);
+  }
+
+  /**
+   * Atomically ingests a machine's UTC-hourly snapshot (P1-1, P1-2, P1-3, P1-4).
+   * Rejects out-of-order stale snapshots where `seq <= lastSeq`.
+   */
+  ingest(payload: IngestPayload, nowMs: number = Date.now()): IngestResponse {
+    const sinceMs = Date.parse(payload.coverage.sinceUtc);
+    const untilMs = Date.parse(payload.coverage.untilUtc);
+
+    let stale = false;
+    let usageBucketsReplaced = 0;
+    let activityBucketsReplaced = 0;
+
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const existing = this.db
+        .prepare(`SELECT last_seq FROM machines WHERE machine_id = ?`)
+        .get(payload.machineId) as { last_seq: number } | undefined;
+
+      if (existing && payload.seq <= Number(existing.last_seq)) {
+        stale = true;
+        this.db.exec("COMMIT");
+      } else {
+        this.db
+          .prepare(
+            `INSERT INTO machines (
+              machine_id, machine_name, platform, agent_version,
+              reported_time_zone, last_seen_ms, last_seq
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(machine_id) DO UPDATE SET
+              machine_name = excluded.machine_name,
+              platform = COALESCE(excluded.platform, machines.platform),
+              agent_version = COALESCE(excluded.agent_version, machines.agent_version),
+              reported_time_zone = excluded.reported_time_zone,
+              last_seen_ms = excluded.last_seen_ms,
+              last_seq = excluded.last_seq`,
+          )
+          .run(
+            payload.machineId,
+            payload.machineName,
+            payload.platform ?? null,
+            payload.agentVersion ?? null,
+            payload.reportedTimeZone,
+            nowMs,
+            payload.seq,
+          );
+
+        const deleteUsage = this.db.prepare(
+          `DELETE FROM usage_buckets
+           WHERE machine_id = ? AND provider = ? AND bucket_ms >= ? AND bucket_ms < ?`,
+        );
+        const deleteActivity = this.db.prepare(
+          `DELETE FROM activity_buckets
+           WHERE machine_id = ? AND provider = ? AND bucket_ms >= ? AND bucket_ms < ?`,
+        );
+        const deleteSources = this.db.prepare(
+          `DELETE FROM machine_sources WHERE machine_id = ? AND provider = ?`,
+        );
+
+        const providerSet = new Set<UsageProvider>(payload.providers);
+
+        for (const provider of providerSet) {
+          if (payload.coverage.complete) {
+            deleteUsage.run(payload.machineId, provider, sinceMs, untilMs);
+            deleteActivity.run(payload.machineId, provider, sinceMs, untilMs);
+          }
+          // Replace active store/source metadata for reported providers so unmounted stores are cleaned (P1-3).
+          deleteSources.run(payload.machineId, provider);
+        }
+
+        const upsertUsage = this.db.prepare(`
+          INSERT INTO usage_buckets (
+            machine_id, provider, bucket_utc, bucket_ms, model, project, agent,
+            uncached_input_tokens, cached_input_tokens, cache_creation_tokens,
+            output_tokens, reasoning_tokens, cost_usd,
+            cost_input, cost_cache_read, cost_cache_write, cost_output,
+            cache_savings_usd, records, unpriced_records, unpriced_tokens
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(machine_id, provider, bucket_utc, model, project, agent) DO UPDATE SET
+            bucket_ms = excluded.bucket_ms,
+            uncached_input_tokens = excluded.uncached_input_tokens,
+            cached_input_tokens = excluded.cached_input_tokens,
+            cache_creation_tokens = excluded.cache_creation_tokens,
+            output_tokens = excluded.output_tokens,
+            reasoning_tokens = excluded.reasoning_tokens,
+            cost_usd = excluded.cost_usd,
+            cost_input = excluded.cost_input,
+            cost_cache_read = excluded.cost_cache_read,
+            cost_cache_write = excluded.cost_cache_write,
+            cost_output = excluded.cost_output,
+            cache_savings_usd = excluded.cache_savings_usd,
+            records = excluded.records,
+            unpriced_records = excluded.unpriced_records,
+            unpriced_tokens = excluded.unpriced_tokens
+        `);
+
+        for (const b of payload.usageBuckets) {
+          if (!providerSet.has(b.provider)) continue;
+          const bucketMs = parseUtcHourBucketMs(b.bucket);
+          if (bucketMs < sinceMs || bucketMs >= untilMs) continue;
+          upsertUsage.run(
+            payload.machineId,
+            b.provider,
+            b.bucket,
+            bucketMs,
+            b.model,
+            b.project ?? "",
+            b.agent ?? "",
+            b.totals.uncachedInputTokens,
+            b.totals.cachedInputTokens,
+            b.totals.cacheCreationTokens,
+            b.totals.outputTokens,
+            b.totals.reasoningTokens,
+            b.costUsd,
+            b.categoryCostUsd.input,
+            b.categoryCostUsd.cacheRead,
+            b.categoryCostUsd.cacheWrite,
+            b.categoryCostUsd.output,
+            b.cacheSavingsUsd,
+            b.records,
+            b.unpricedRecords,
+            b.unpricedTokens ?? 0,
+          );
+          usageBucketsReplaced += 1;
+        }
+
+        const upsertActivity = this.db.prepare(`
+          INSERT INTO activity_buckets (
+            machine_id, provider, bucket_utc, bucket_ms, project, agent,
+            kind, namespace, name, calls, errors, duration_ms
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(machine_id, provider, bucket_utc, project, agent, kind, namespace, name) DO UPDATE SET
+            bucket_ms = excluded.bucket_ms,
+            calls = excluded.calls,
+            errors = excluded.errors,
+            duration_ms = excluded.duration_ms
+        `);
+
+        for (const a of payload.activityBuckets) {
+          if (!providerSet.has(a.provider)) continue;
+          const bucketMs = parseUtcHourBucketMs(a.bucket);
+          if (bucketMs < sinceMs || bucketMs >= untilMs) continue;
+          upsertActivity.run(
+            payload.machineId,
+            a.provider,
+            a.bucket,
+            bucketMs,
+            a.project ?? "",
+            a.agent ?? "",
+            a.kind,
+            a.namespace ?? "",
+            a.name,
+            a.calls,
+            a.errors,
+            a.durationMs ?? 0,
+          );
+          activityBucketsReplaced += 1;
+        }
+
+        const upsertSource = this.db.prepare(`
+          INSERT INTO machine_sources (
+            machine_id, provider, source_id, store_id, account_id,
+            status, sessions, scanned_files, message, updated_at_ms
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(machine_id, provider, source_id) DO UPDATE SET
+            store_id = excluded.store_id,
+            account_id = excluded.account_id,
+            status = excluded.status,
+            sessions = excluded.sessions,
+            scanned_files = excluded.scanned_files,
+            message = excluded.message,
+            updated_at_ms = excluded.updated_at_ms
+        `);
+
+        for (const s of payload.sources) {
+          upsertSource.run(
+            payload.machineId,
+            s.provider,
+            s.sourceId,
+            s.storeId ?? null,
+            s.accountId ?? null,
+            s.status,
+            s.sessions,
+            s.scannedFiles,
+            s.message ?? null,
+            nowMs,
+          );
+        }
+
+        if (payload.projects) {
+          const upsertProject = this.db.prepare(`
+            INSERT INTO machine_projects (
+              machine_id, project_key, name, root, remote, sessions, updated_at_ms
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(machine_id, project_key) DO UPDATE SET
+              name = excluded.name,
+              root = COALESCE(excluded.root, machine_projects.root),
+              remote = COALESCE(excluded.remote, machine_projects.remote),
+              sessions = excluded.sessions,
+              updated_at_ms = excluded.updated_at_ms
+          `);
+          for (const [key, proj] of Object.entries(payload.projects)) {
+            upsertProject.run(
+              payload.machineId,
+              key,
+              proj.name,
+              proj.root ?? null,
+              proj.remote ?? null,
+              proj.sessions ?? 0,
+              nowMs,
+            );
+          }
+        }
+
+        this.db.exec("COMMIT");
+      }
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+
+    let quotaSnapshotsRecorded = 0;
+    let resetsDetected = 0;
+
+    if (!stale) {
+      for (const marker of payload.creditRedemptions) {
+        this.quotaStore.recordCreditRedemption(marker);
+      }
+      if (payload.quotaSnapshots.length > 0) {
+        const result = this.quotaStore.recordSnapshots(payload.quotaSnapshots);
+        quotaSnapshotsRecorded = result.recorded;
+        resetsDetected = result.resetsDetected;
+      }
+    }
+
+    return {
+      accepted: true,
+      stale,
+      machineId: payload.machineId,
+      seq: payload.seq,
+      usageBucketsReplaced,
+      activityBucketsReplaced,
+      quotaSnapshotsRecorded,
+      resetsDetected,
+      serverTime: new Date(nowMs).toISOString(),
+    };
+  }
+
+  /** Coordinates distributed quota polling across machines per `(provider, accountKey)` (P1-4). */
+  acquireLease(req: ParsedLeaseRequest, nowMs: number = Date.now()): LeaseResponse {
+    const accountKey = req.accountKey.trim().toLowerCase();
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const existing = this.db
+        .prepare(
+          `SELECT holder_machine_id, expires_at_ms
+           FROM poll_leases
+           WHERE provider = ? AND account_key = ?`,
+        )
+        .get(req.provider, accountKey) as
+        | { holder_machine_id: string; expires_at_ms: number }
+        | undefined;
+
+      if (
+        !existing ||
+        Number(existing.expires_at_ms) <= nowMs ||
+        existing.holder_machine_id === req.machineId
+      ) {
+        const expiresAtMs = nowMs + req.ttlSeconds * 1000;
+        this.db
+          .prepare(
+            `INSERT INTO poll_leases (provider, account_key, holder_machine_id, expires_at_ms, updated_at_ms)
+             VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT(provider, account_key) DO UPDATE SET
+               holder_machine_id = excluded.holder_machine_id,
+               expires_at_ms = excluded.expires_at_ms,
+               updated_at_ms = excluded.updated_at_ms`,
+          )
+          .run(req.provider, accountKey, req.machineId, expiresAtMs, nowMs);
+        this.db.exec("COMMIT");
+        return {
+          granted: true,
+          holderMachineId: req.machineId,
+          expiresAtMs,
+          retryAfterSeconds: 0,
+        };
+      }
+
+      const expiresAtMs = Number(existing.expires_at_ms);
+      this.db.exec("COMMIT");
+      return {
+        granted: false,
+        holderMachineId: existing.holder_machine_id,
+        expiresAtMs,
+        retryAfterSeconds: Math.max(1, Math.ceil((expiresAtMs - nowMs) / 1000)),
+      };
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  /** Prunes expired buckets, stale leases, and old quota history (P2-1). */
+  prune(nowMs: number = Date.now()): { readonly usageDeleted: number; readonly activityDeleted: number } {
+    const cutoffMs = nowMs - this.retentionDays * DAY_MS;
+    const u = this.db.prepare(`DELETE FROM usage_buckets WHERE bucket_ms < ?`).run(cutoffMs);
+    const a = this.db.prepare(`DELETE FROM activity_buckets WHERE bucket_ms < ?`).run(cutoffMs);
+    this.db.prepare(`DELETE FROM poll_leases WHERE expires_at_ms < ?`).run(nowMs - HOUR_MS);
+    this.quotaStore.prune(nowMs);
+    return {
+      usageDeleted: Number(u.changes),
+      activityDeleted: Number(a.changes),
+    };
+  }
+
+  queryQuotaHistory(query: QuotaHistoryInput, nowMs: number = Date.now()): QuotaHistoryOutput {
+    return this.quotaStore.queryHistory({
+      nowMs,
+      days: query.days,
+      bucketHours: query.bucketHours,
+      provider: query.provider,
+    });
+  }
+
+  listMachines(nowMs: number = Date.now()): MachineSummary[] {
+    const machineRows = this.db
+      .prepare(
+        `SELECT machine_id, machine_name, platform, agent_version, reported_time_zone, last_seen_ms, last_seq
+         FROM machines
+         ORDER BY last_seen_ms DESC, machine_id ASC`,
+      )
+      .all() as unknown as Array<{
+      machine_id: string;
+      machine_name: string;
+      platform: string | null;
+      agent_version: string | null;
+      reported_time_zone: string | null;
+      last_seen_ms: number;
+      last_seq: number;
+    }>;
+
+    const providerRows = this.db
+      .prepare(
+        `SELECT DISTINCT machine_id, provider FROM machine_sources
+         UNION
+         SELECT DISTINCT machine_id, provider FROM usage_buckets`,
+      )
+      .all() as unknown as Array<{ machine_id: string; provider: UsageProvider }>;
+
+    const byMachine = new Map<string, UsageProvider[]>();
+    for (const r of providerRows) {
+      const list = byMachine.get(r.machine_id) ?? [];
+      if (!list.includes(r.provider)) list.push(r.provider);
+      byMachine.set(r.machine_id, list);
+    }
+
+    return machineRows.map((m) => ({
+      machineId: m.machine_id,
+      machineName: m.machine_name,
+      platform: m.platform,
+      agentVersion: m.agent_version,
+      reportedTimeZone: m.reported_time_zone,
+      lastSeenAt: new Date(Number(m.last_seen_ms)).toISOString(),
+      lastSeq: Number(m.last_seq),
+      online: nowMs - Number(m.last_seen_ms) <= this.machineOnlineWindowMs,
+      providers: (byMachine.get(m.machine_id) ?? []).sort(),
+    }));
+  }
+
+  /**
+   * Computes suppressed `(machineId, provider)` pairs due to shared transcript stores
+   * or shared cloud accounts (e.g., Cursor logged into the same account on multiple machines) (P1-3).
+   */
+  private resolveDeduplication(): {
+    readonly suppressed: Set<string>;
+    readonly notes: string[];
+  } {
+    const sources = this.db
+      .prepare(
+        `SELECT machine_id, provider, source_id, store_id, account_id, status, sessions, scanned_files, message, updated_at_ms
+         FROM machine_sources
+         WHERE status = 'ok'`,
+      )
+      .all() as unknown as RawSourceRow[];
+
+    const suppressed = new Set<string>();
+    const notes: string[] = [];
+
+    const byStore = new Map<string, RawSourceRow[]>();
+    const byAccount = new Map<string, RawSourceRow[]>();
+
+    for (const s of sources) {
+      if (s.store_id) {
+        const key = `${s.provider}\0${s.store_id}`;
+        const list = byStore.get(key) ?? [];
+        list.push(s);
+        byStore.set(key, list);
+      }
+      if (s.account_id) {
+        const key = `${s.provider}\0${s.account_id}`;
+        const list = byAccount.get(key) ?? [];
+        list.push(s);
+        byAccount.set(key, list);
+      }
+    }
+
+    const dedupeGroups = (groups: Map<string, RawSourceRow[]>, kind: "store" | "account") => {
+      for (const [key, list] of groups) {
+        const distinctMachines = new Map<string, RawSourceRow>();
+        for (const row of list) {
+          const prev = distinctMachines.get(row.machine_id);
+          if (!prev || Number(row.updated_at_ms) > Number(prev.updated_at_ms)) {
+            distinctMachines.set(row.machine_id, row);
+          }
+        }
+        if (distinctMachines.size <= 1) continue;
+        const ranked = [...distinctMachines.values()].sort(
+          (a, b) =>
+            Number(b.updated_at_ms) - Number(a.updated_at_ms) ||
+            a.machine_id.localeCompare(b.machine_id),
+        );
+        const winner = ranked[0]!;
+        const provider = key.split("\0")[0]!;
+        for (let i = 1; i < ranked.length; i += 1) {
+          const loser = ranked[i]!;
+          const pairKey = `${loser.machine_id}\0${provider}`;
+          if (!suppressed.has(pairKey)) {
+            suppressed.add(pairKey);
+            notes.push(
+              `Deduplicated ${provider} (${kind} match): kept ${winner.machine_id}, suppressed ${loser.machine_id}.`,
+            );
+          }
+        }
+      }
+    };
+
+    dedupeGroups(byStore, "store");
+    dedupeGroups(byAccount, "account");
+
+    return { suppressed, notes };
+  }
+
+  private loadUsageRows(sinceMs: number, untilMs: number, machineId?: string, provider?: UsageProvider): RawUsageRow[] {
+    const clauses = ["bucket_ms >= ?", "bucket_ms < ?"];
+    const params: Array<string | number> = [sinceMs, untilMs];
+    if (machineId) {
+      clauses.push("machine_id = ?");
+      params.push(machineId);
+    }
+    if (provider) {
+      clauses.push("provider = ?");
+      params.push(provider);
+    }
+    return this.db
+      .prepare(
+        `SELECT machine_id, provider, bucket_utc, bucket_ms, model, project, agent,
+                uncached_input_tokens, cached_input_tokens, cache_creation_tokens,
+                output_tokens, reasoning_tokens, cost_usd,
+                cost_input, cost_cache_read, cost_cache_write, cost_output,
+                cache_savings_usd, records, unpriced_records, unpriced_tokens
+         FROM usage_buckets
+         WHERE ${clauses.join(" AND ")}`,
+      )
+      .all(...params) as unknown as RawUsageRow[];
+  }
+
+  private loadActivityRows(
+    sinceMs: number,
+    untilMs: number,
+    machineId?: string,
+    provider?: UsageProvider,
+  ): RawActivityRow[] {
+    const clauses = ["bucket_ms >= ?", "bucket_ms < ?"];
+    const params: Array<string | number> = [sinceMs, untilMs];
+    if (machineId) {
+      clauses.push("machine_id = ?");
+      params.push(machineId);
+    }
+    if (provider) {
+      clauses.push("provider = ?");
+      params.push(provider);
+    }
+    return this.db
+      .prepare(
+        `SELECT machine_id, provider, bucket_utc, bucket_ms, project, agent,
+                kind, namespace, name, calls, errors, duration_ms
+         FROM activity_buckets
+         WHERE ${clauses.join(" AND ")}`,
+      )
+      .all(...params) as unknown as RawActivityRow[];
+  }
+
+  private buildUsageSummary(
+    usageRows: readonly RawUsageRow[],
+    activityRows: readonly RawActivityRow[],
+    sources: readonly RawSourceRow[],
+    projects: Readonly<Record<string, UsageProject>>,
+    timeZone: string,
+    resolution: UsageResolution,
+    nowMs: number,
+  ): UsageSummary {
+    const usageMap = new Map<string, UsageBucket>();
+    for (const r of usageRows) {
+      const localBucket = formatBucketInTimeZone(Number(r.bucket_ms), timeZone, resolution);
+      const key = `${localBucket}\0${r.provider}\0${r.model}\0${r.project}\0${r.agent}`;
+      const existing = usageMap.get(key);
+      if (!existing) {
+        usageMap.set(key, {
+          bucket: localBucket,
+          provider: r.provider,
+          model: r.model,
+          ...(r.project ? { project: r.project } : {}),
+          ...(r.agent ? { agent: r.agent } : {}),
+          totals: {
+            uncachedInputTokens: Number(r.uncached_input_tokens),
+            cachedInputTokens: Number(r.cached_input_tokens),
+            cacheCreationTokens: Number(r.cache_creation_tokens),
+            outputTokens: Number(r.output_tokens),
+            reasoningTokens: Number(r.reasoning_tokens),
+          },
+          costUsd: Number(r.cost_usd),
+          categoryCostUsd: {
+            input: Number(r.cost_input),
+            cacheRead: Number(r.cost_cache_read),
+            cacheWrite: Number(r.cost_cache_write),
+            output: Number(r.cost_output),
+          },
+          cacheSavingsUsd: Number(r.cache_savings_usd),
+          records: Number(r.records),
+          unpricedRecords: Number(r.unpriced_records),
+          unpricedTokens: Number(r.unpriced_tokens),
+        });
+      } else {
+        existing.totals.uncachedInputTokens += Number(r.uncached_input_tokens);
+        existing.totals.cachedInputTokens += Number(r.cached_input_tokens);
+        existing.totals.cacheCreationTokens += Number(r.cache_creation_tokens);
+        existing.totals.outputTokens += Number(r.output_tokens);
+        existing.totals.reasoningTokens += Number(r.reasoning_tokens);
+        existing.costUsd += Number(r.cost_usd);
+        existing.categoryCostUsd.input += Number(r.cost_input);
+        existing.categoryCostUsd.cacheRead += Number(r.cost_cache_read);
+        existing.categoryCostUsd.cacheWrite += Number(r.cost_cache_write);
+        existing.categoryCostUsd.output += Number(r.cost_output);
+        existing.cacheSavingsUsd += Number(r.cache_savings_usd);
+        existing.records += Number(r.records);
+        existing.unpricedRecords += Number(r.unpriced_records);
+        existing.unpricedTokens = (existing.unpricedTokens ?? 0) + Number(r.unpriced_tokens);
+      }
+    }
+
+    const activityMap = new Map<string, ActivityBucket>();
+    for (const a of activityRows) {
+      const localBucket = formatBucketInTimeZone(Number(a.bucket_ms), timeZone, resolution);
+      const key = `${localBucket}\0${a.provider}\0${a.project}\0${a.agent}\0${a.kind}\0${a.namespace}\0${a.name}`;
+      const existing = activityMap.get(key);
+      if (!existing) {
+        activityMap.set(key, {
+          bucket: localBucket,
+          provider: a.provider,
+          ...(a.project ? { project: a.project } : {}),
+          ...(a.agent ? { agent: a.agent } : {}),
+          kind: a.kind,
+          ...(a.namespace ? { namespace: a.namespace } : {}),
+          name: a.name,
+          calls: Number(a.calls),
+          errors: Number(a.errors),
+          ...(Number(a.duration_ms) > 0 ? { durationMs: Number(a.duration_ms) } : {}),
+        });
+      } else {
+        existing.calls += Number(a.calls);
+        existing.errors += Number(a.errors);
+        if (Number(a.duration_ms) > 0) {
+          existing.durationMs = (existing.durationMs ?? 0) + Number(a.duration_ms);
+        }
+      }
+    }
+
+    const sourceByProvider = new Map<UsageProvider, ProviderSource>();
+    for (const s of sources) {
+      const prev = sourceByProvider.get(s.provider);
+      if (!prev) {
+        sourceByProvider.set(s.provider, {
+          provider: s.provider,
+          status: s.status,
+          sessions: Number(s.sessions),
+          scannedFiles: Number(s.scanned_files),
+          message: s.message,
+          ...(s.store_id ? { storeId: s.store_id } : {}),
+        });
+      } else {
+        prev.sessions += Number(s.sessions);
+        prev.scannedFiles += Number(s.scanned_files);
+        if (s.status === "ok") prev.status = "ok";
+      }
+    }
+
+    const buckets = [...usageMap.values()].sort((a, b) => a.bucket.localeCompare(b.bucket));
+    const activityBuckets = [...activityMap.values()].sort((a, b) => a.bucket.localeCompare(b.bucket));
+
+    return {
+      readAt: new Date(nowMs).toISOString(),
+      resolution,
+      timeZone,
+      buckets,
+      activityBuckets,
+      projects: { ...projects },
+      sources: [...sourceByProvider.values()],
+      pricing: {
+        status: "cached",
+        fetchedAt: new Date(nowMs).toISOString(),
+        knownModels: new Set(buckets.map((b) => b.model)).size,
+      },
+      scanDurationMs: 0,
+    };
+  }
+
+  queryDashboard(query: ParsedDashboardQuery, nowMs: number = Date.now()): DashboardPayload {
+    const { sinceMs, untilMs, resolution } = resolveRangeWindow(query.range, nowMs, query.tz);
+    const machines = this.listMachines(nowMs);
+    const { suppressed, notes } = this.resolveDeduplication();
+
+    const rawUsage = this.loadUsageRows(sinceMs, untilMs, query.machineId, query.provider);
+    const rawActivity = this.loadActivityRows(sinceMs, untilMs, query.machineId, query.provider);
+    const rawSources = this.db
+      .prepare(
+        `SELECT machine_id, provider, source_id, store_id, account_id, status, sessions, scanned_files, message, updated_at_ms
+         FROM machine_sources`,
+      )
+      .all() as unknown as RawSourceRow[];
+
+    const rawProjects = this.db
+      .prepare(`SELECT machine_id, project_key, name, root, remote, sessions FROM machine_projects`)
+      .all() as unknown as Array<{
+      machine_id: string;
+      project_key: string;
+      name: string;
+      root: string | null;
+      remote: string | null;
+      sessions: number;
+    }>;
+
+    const mergedProjects: Record<string, UsageProject> = {};
+    const projectsByMachine = new Map<string, Record<string, UsageProject>>();
+    for (const p of rawProjects) {
+      const mMap = projectsByMachine.get(p.machine_id) ?? {};
+      mMap[p.project_key] = {
+        name: p.name,
+        root: p.root,
+        remote: p.remote,
+        sessions: Number(p.sessions),
+      };
+      projectsByMachine.set(p.machine_id, mMap);
+
+      const prev = mergedProjects[p.project_key];
+      if (!prev) {
+        mergedProjects[p.project_key] = {
+          name: p.name,
+          root: p.root,
+          remote: p.remote,
+          sessions: Number(p.sessions),
+        };
+      } else {
+        prev.sessions = (prev.sessions ?? 0) + Number(p.sessions);
+      }
+    }
+
+    // Apply cross-machine dedupe only when querying across all machines (not when filtered to 1 machine).
+    const dedupedUsage = query.machineId
+      ? rawUsage
+      : rawUsage.filter((r) => !suppressed.has(`${r.machine_id}\0${r.provider}`));
+    const dedupedActivity = query.machineId
+      ? rawActivity
+      : rawActivity.filter((r) => !suppressed.has(`${r.machine_id}\0${r.provider}`));
+    const dedupedSources = query.machineId
+      ? rawSources.filter((s) => s.machine_id === query.machineId)
+      : rawSources.filter((s) => !suppressed.has(`${s.machine_id}\0${s.provider}`));
+
+    const summary = this.buildUsageSummary(
+      dedupedUsage,
+      dedupedActivity,
+      dedupedSources,
+      mergedProjects,
+      query.tz,
+      resolution,
+      nowMs,
+    );
+
+    const perMachine: Record<string, UsageSummary> = {};
+    for (const m of machines) {
+      if (query.machineId && m.machineId !== query.machineId) continue;
+      const mUsage = rawUsage.filter((r) => r.machine_id === m.machineId);
+      const mActivity = rawActivity.filter((r) => r.machine_id === m.machineId);
+      const mSources = rawSources.filter((s) => s.machine_id === m.machineId);
+      perMachine[m.machineId] = this.buildUsageSummary(
+        mUsage,
+        mActivity,
+        mSources,
+        projectsByMachine.get(m.machineId) ?? {},
+        query.tz,
+        resolution,
+        nowMs,
+      );
+    }
+
+    const quotaHistory = this.quotaStore.queryHistory({
+      nowMs,
+      days: query.quotaDays,
+      provider: query.provider,
+    });
+
+    return {
+      generatedAt: new Date(nowMs).toISOString(),
+      timeZone: query.tz,
+      range: query.range,
+      resolution,
+      since: new Date(sinceMs).toISOString(),
+      until: new Date(untilMs).toISOString(),
+      machines,
+      summary,
+      perMachine,
+      quotaHistory,
+      dedupeNotes: query.machineId ? [] : notes,
+    };
+  }
+
+  queryWidget(query: ParsedWidgetQuery, nowMs: number = Date.now()): WidgetPayload {
+    const todayStartMs = startOfLocalDayMs(nowMs, query.tz);
+    const last7dStartMs = shiftLocalDayStartMs(nowMs, query.tz, -6);
+    const last14dStartMs = shiftLocalDayStartMs(nowMs, query.tz, -13);
+    const last30dStartMs = shiftLocalDayStartMs(nowMs, query.tz, -29);
+    const untilMs = Math.ceil(nowMs / HOUR_MS) * HOUR_MS;
+
+    const { suppressed } = this.resolveDeduplication();
+    const rawUsage = this.loadUsageRows(last30dStartMs, untilMs).filter(
+      (r) => !suppressed.has(`${r.machine_id}\0${r.provider}`),
+    );
+    const rawActivity7d = this.loadActivityRows(last7dStartMs, untilMs).filter(
+      (r) => !suppressed.has(`${r.machine_id}\0${r.provider}`),
+    );
+
+    let today = emptyPeriodTotals();
+    let last7d = emptyPeriodTotals();
+    let last30d = emptyPeriodTotals();
+
+    const dailyMap = new Map<string, WidgetDailyPoint>();
+    for (let offset = -13; offset <= 0; offset += 1) {
+      const dayMs = shiftLocalDayStartMs(nowMs, query.tz, offset);
+      const dateStr = formatBucketInTimeZone(dayMs, query.tz, "day");
+      dailyMap.set(dateStr, { date: dateStr, costUsd: 0, totalTokens: 0 });
+    }
+
+    const providerTotals = new Map<UsageProvider, { costUsd: number; totalTokens: number }>();
+
+    for (const row of rawUsage) {
+      const ms = Number(row.bucket_ms);
+      last30d = addRowToPeriod(last30d, row);
+      if (ms >= last7dStartMs) {
+        last7d = addRowToPeriod(last7d, row);
+        const p = providerTotals.get(row.provider) ?? { costUsd: 0, totalTokens: 0 };
+        p.costUsd += Number(row.cost_usd);
+        p.totalTokens += rowTotalTokens(row);
+        providerTotals.set(row.provider, p);
+      }
+      if (ms >= todayStartMs) {
+        today = addRowToPeriod(today, row);
+      }
+      if (ms >= last14dStartMs) {
+        const dateStr = formatBucketInTimeZone(ms, query.tz, "day");
+        const dayPoint = dailyMap.get(dateStr);
+        if (dayPoint) {
+          dayPoint.costUsd += Number(row.cost_usd);
+          dayPoint.totalTokens += rowTotalTokens(row);
+        }
+      }
+    }
+
+    const total7dCost = last7d.costUsd;
+    const total7dTokens = last7d.totalTokens;
+    const topProviders: WidgetProviderShare[] = [...providerTotals.entries()]
+      .map(([provider, stats]) => ({
+        provider,
+        costUsd: stats.costUsd,
+        totalTokens: stats.totalTokens,
+        sharePct:
+          total7dCost > 0
+            ? Math.min(100, Math.round((stats.costUsd / total7dCost) * 1000) / 10)
+            : total7dTokens > 0
+              ? Math.min(100, Math.round((stats.totalTokens / total7dTokens) * 1000) / 10)
+              : 0,
+      }))
+      .sort((a, b) => b.costUsd - a.costUsd || b.totalTokens - a.totalTokens)
+      .slice(0, 6);
+
+    const byKind = { tool: 0, mcp: 0, skill: 0, subagent: 0 };
+    let totalCalls = 0;
+    let totalErrors = 0;
+    const itemMap = new Map<
+      string,
+      { kind: ActivityKind; namespace: string | null; name: string; calls: number; errors: number }
+    >();
+
+    for (const a of rawActivity7d) {
+      const calls = Number(a.calls);
+      const errors = Number(a.errors);
+      byKind[a.kind] += calls;
+      totalCalls += calls;
+      totalErrors += errors;
+      const key = `${a.kind}\0${a.namespace}\0${a.name}`;
+      const existing = itemMap.get(key);
+      if (!existing) {
+        itemMap.set(key, {
+          kind: a.kind,
+          namespace: a.namespace || null,
+          name: a.name,
+          calls,
+          errors,
+        });
+      } else {
+        existing.calls += calls;
+        existing.errors += errors;
+      }
+    }
+
+    const topItems = [...itemMap.values()]
+      .sort((a, b) => b.calls - a.calls)
+      .slice(0, 8);
+
+    const machines = this.listMachines(nowMs);
+    const quotaHistory = this.quotaStore.queryHistory({
+      nowMs,
+      days: query.quotaDays,
+    });
+
+    return {
+      generatedAt: new Date(nowMs).toISOString(),
+      timeZone: query.tz,
+      today,
+      last7d,
+      last30d,
+      dailyTrend: [...dailyMap.values()],
+      topProviders,
+      activityLast7d: {
+        totalCalls,
+        totalErrors,
+        byKind,
+        topItems,
+      },
+      machinesOnline: machines.filter((m) => m.online).length,
+      machinesTotal: machines.length,
+      quotaSeries: quotaHistory.series,
+    };
+  }
+}

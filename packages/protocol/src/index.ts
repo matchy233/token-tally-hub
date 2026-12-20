@@ -1,0 +1,341 @@
+import { z } from "zod";
+import {
+  ActivityBucket,
+  ActivityKind,
+  CategoryCost,
+  PricingInfo,
+  ProviderSource,
+  QuotaBarPoint,
+  QuotaHistoryInput,
+  QuotaHistoryOutput,
+  QuotaResetEvent,
+  QuotaResetReason,
+  QuotaSnapshotInput,
+  QuotaSnapshotSource,
+  QuotaWindowSeries,
+  TokenTotals,
+  UsageBucket,
+  UsageProject,
+  UsageProvider,
+  UsageResolution,
+  UsageSummary,
+} from "paseo-token-tally/contracts";
+
+export {
+  ActivityBucket,
+  ActivityKind,
+  CategoryCost,
+  PricingInfo,
+  ProviderSource,
+  QuotaBarPoint,
+  QuotaHistoryInput,
+  QuotaHistoryOutput,
+  QuotaResetEvent,
+  QuotaResetReason,
+  QuotaSnapshotInput,
+  QuotaSnapshotSource,
+  QuotaWindowSeries,
+  TokenTotals,
+  UsageBucket,
+  UsageProject,
+  UsageProvider,
+  UsageResolution,
+  UsageSummary,
+};
+export type UsageProject = z.infer<typeof UsageProject>;
+
+/** UTC hourly bucket key, e.g. `2026-12-19T14`. */
+export const UtcHourBucket = z.string().regex(/^\d{4}-\d{2}-\d{2}T\d{2}$/, "Expected UTC hour bucket YYYY-MM-DDTHH");
+export type UtcHourBucket = z.infer<typeof UtcHourBucket>;
+
+/** Safe opaque identifier (no raw filesystem paths or control chars). */
+export const OpaqueAccountKey = z
+  .string()
+  .min(1)
+  .max(128)
+  .refine((v) => !/[\\/]/.test(v) && !v.includes(".."), {
+    message: "accountKey must not contain raw filesystem path separators",
+  });
+
+export const MachineIdSchema = z
+  .string()
+  .min(1)
+  .max(128)
+  .regex(/^[a-zA-Z0-9._:-]+$/, "Invalid machineId format");
+
+export const IngestCoverageSchema = z
+  .object({
+    /** Inclusive UTC ISO instant aligned to an hour boundary. */
+    sinceUtc: z.string().datetime({ offset: true }),
+    /** Exclusive UTC ISO instant aligned to an hour boundary. */
+    untilUtc: z.string().datetime({ offset: true }),
+    /** True when the agent scanned the full [sinceUtc, untilUtc) range for all listed providers. */
+    complete: z.boolean(),
+  })
+  .refine((c) => Date.parse(c.untilUtc) > Date.parse(c.sinceUtc), {
+    message: "coverage.untilUtc must be strictly after coverage.sinceUtc",
+  });
+export type IngestCoverage = z.infer<typeof IngestCoverageSchema>;
+
+export const MachineSourceMetadataSchema = z.object({
+  provider: UsageProvider,
+  /** Stable identifier for the concrete local/remote source on this machine. */
+  sourceId: z.string().min(1).max(128),
+  /** Shared transcript-store hash when multiple machines mount the same directory. */
+  storeId: z.string().min(1).max(128).optional(),
+  /** Provider account identifier for account-level dedupe (e.g. Cursor). */
+  accountId: OpaqueAccountKey.optional(),
+  status: z.enum(["ok", "missing", "failed"]),
+  sessions: z.number().int().nonnegative(),
+  scannedFiles: z.number().int().nonnegative(),
+  message: z.string().nullable().optional(),
+});
+export type MachineSourceMetadata = z.infer<typeof MachineSourceMetadataSchema>;
+
+export const CreditRedemptionInputSchema = z.object({
+  provider: UsageProvider,
+  accountKey: OpaqueAccountKey,
+  atMs: z.number().int().nonnegative(),
+});
+export type CreditRedemptionInput = z.infer<typeof CreditRedemptionInputSchema>;
+
+export const UtcUsageBucketSchema = UsageBucket.extend({
+  bucket: UtcHourBucket,
+});
+export type UtcUsageBucket = z.infer<typeof UtcUsageBucketSchema>;
+
+export const UtcActivityBucketSchema = ActivityBucket.extend({
+  bucket: UtcHourBucket,
+});
+export type UtcActivityBucket = z.infer<typeof UtcActivityBucketSchema>;
+
+export const IngestPayloadSchema = z.object({
+  schemaVersion: z.literal(1),
+  machineId: MachineIdSchema,
+  machineName: z.string().min(1).max(128),
+  platform: z.string().min(1).max(32).optional(),
+  agentVersion: z.string().min(1).max(32).optional(),
+  /** Monotonically increasing sequence number per machineId to reject stale out-of-order snapshots. */
+  seq: z.number().int().positive(),
+  sentAt: z.string().datetime({ offset: true }),
+  reportedTimeZone: z.string().min(1).max(64),
+  coverage: IngestCoverageSchema,
+  /** Providers included in this snapshot (replaced atomically for [sinceUtc, untilUtc)). */
+  providers: z.array(UsageProvider).min(1),
+  usageBuckets: z.array(UtcUsageBucketSchema),
+  activityBuckets: z.array(UtcActivityBucketSchema).default([]),
+  projects: z.record(z.string(), UsageProject).optional(),
+  sources: z.array(MachineSourceMetadataSchema).default([]),
+  quotaSnapshots: z.array(QuotaSnapshotInput).default([]),
+  creditRedemptions: z.array(CreditRedemptionInputSchema).default([]),
+});
+export type IngestPayload = z.infer<typeof IngestPayloadSchema>;
+
+export const IngestResponseSchema = z.object({
+  accepted: z.boolean(),
+  stale: z.boolean().default(false),
+  machineId: z.string(),
+  seq: z.number().int().nonnegative(),
+  usageBucketsReplaced: z.number().int().nonnegative(),
+  activityBucketsReplaced: z.number().int().nonnegative(),
+  quotaSnapshotsRecorded: z.number().int().nonnegative(),
+  resetsDetected: z.number().int().nonnegative(),
+  serverTime: z.string().datetime({ offset: true }),
+});
+export type IngestResponse = z.infer<typeof IngestResponseSchema>;
+
+export const LeaseRequestSchema = z.object({
+  provider: UsageProvider,
+  accountKey: OpaqueAccountKey,
+  machineId: MachineIdSchema,
+  ttlSeconds: z.number().int().min(30).max(3600).default(300),
+});
+export type LeaseRequest = z.input<typeof LeaseRequestSchema>;
+export type ParsedLeaseRequest = z.infer<typeof LeaseRequestSchema>;
+
+export const LeaseResponseSchema = z.object({
+  granted: z.boolean(),
+  holderMachineId: z.string(),
+  expiresAtMs: z.number().int().nonnegative(),
+  retryAfterSeconds: z.number().int().nonnegative(),
+});
+export type LeaseResponse = z.infer<typeof LeaseResponseSchema>;
+
+export const DashboardRangeSchema = z.enum(["24h", "7d", "30d", "90d", "all"]);
+export type DashboardRange = z.infer<typeof DashboardRangeSchema>;
+
+export const DashboardQuerySchema = z.object({
+  range: DashboardRangeSchema.default("7d"),
+  tz: z.string().min(1).max(64).default("UTC"),
+  machineId: MachineIdSchema.optional(),
+  provider: UsageProvider.optional(),
+  quotaDays: z.coerce.number().int().min(1).max(90).default(30),
+});
+export interface DashboardQuery {
+  readonly range?: DashboardRange;
+  readonly tz?: string;
+  readonly machineId?: string;
+  readonly provider?: UsageProvider;
+  readonly quotaDays?: number;
+}
+export type ParsedDashboardQuery = z.infer<typeof DashboardQuerySchema>;
+
+export const MachineSummarySchema = z.object({
+  machineId: z.string(),
+  machineName: z.string(),
+  platform: z.string().nullable(),
+  agentVersion: z.string().nullable(),
+  reportedTimeZone: z.string().nullable(),
+  lastSeenAt: z.string(),
+  lastSeq: z.number().int().nonnegative(),
+  online: z.boolean(),
+  providers: z.array(UsageProvider),
+});
+export type MachineSummary = z.infer<typeof MachineSummarySchema>;
+
+export const DashboardPayloadSchema = z.object({
+  generatedAt: z.string(),
+  timeZone: z.string(),
+  range: DashboardRangeSchema,
+  resolution: UsageResolution,
+  since: z.string(),
+  until: z.string(),
+  machines: z.array(MachineSummarySchema),
+  summary: UsageSummary,
+  perMachine: z.record(z.string(), UsageSummary),
+  quotaHistory: QuotaHistoryOutput,
+  dedupeNotes: z.array(z.string()),
+});
+export type DashboardPayload = z.infer<typeof DashboardPayloadSchema>;
+
+export const WidgetQuerySchema = z.object({
+  tz: z.string().min(1).max(64).default("UTC"),
+  quotaDays: z.coerce.number().int().min(1).max(90).default(30),
+});
+export interface WidgetQuery {
+  readonly tz?: string;
+  readonly quotaDays?: number;
+}
+export type ParsedWidgetQuery = z.infer<typeof WidgetQuerySchema>;
+
+export const WidgetPeriodTotalsSchema = z.object({
+  costUsd: z.number().nonnegative(),
+  totalTokens: z.number().int().nonnegative(),
+  uncachedInputTokens: z.number().int().nonnegative(),
+  cachedInputTokens: z.number().int().nonnegative(),
+  cacheCreationTokens: z.number().int().nonnegative(),
+  outputTokens: z.number().int().nonnegative(),
+  reasoningTokens: z.number().int().nonnegative(),
+  cacheSavingsUsd: z.number().nonnegative(),
+  records: z.number().int().nonnegative(),
+});
+export type WidgetPeriodTotals = z.infer<typeof WidgetPeriodTotalsSchema>;
+
+export const WidgetDailyPointSchema = z.object({
+  date: z.string(),
+  costUsd: z.number().nonnegative(),
+  totalTokens: z.number().int().nonnegative(),
+});
+export type WidgetDailyPoint = z.infer<typeof WidgetDailyPointSchema>;
+
+export const WidgetProviderShareSchema = z.object({
+  provider: UsageProvider,
+  costUsd: z.number().nonnegative(),
+  totalTokens: z.number().int().nonnegative(),
+  sharePct: z.number().min(0).max(100),
+});
+export type WidgetProviderShare = z.infer<typeof WidgetProviderShareSchema>;
+
+export const WidgetActivitySummarySchema = z.object({
+  totalCalls: z.number().int().nonnegative(),
+  totalErrors: z.number().int().nonnegative(),
+  byKind: z.object({
+    tool: z.number().int().nonnegative(),
+    mcp: z.number().int().nonnegative(),
+    skill: z.number().int().nonnegative(),
+    subagent: z.number().int().nonnegative(),
+  }),
+  topItems: z.array(
+    z.object({
+      kind: ActivityKind,
+      namespace: z.string().nullable(),
+      name: z.string(),
+      calls: z.number().int().nonnegative(),
+      errors: z.number().int().nonnegative(),
+    }),
+  ),
+});
+export type WidgetActivitySummary = z.infer<typeof WidgetActivitySummarySchema>;
+
+export const WidgetPayloadSchema = z.object({
+  generatedAt: z.string(),
+  timeZone: z.string(),
+  today: WidgetPeriodTotalsSchema,
+  last7d: WidgetPeriodTotalsSchema,
+  last30d: WidgetPeriodTotalsSchema,
+  dailyTrend: z.array(WidgetDailyPointSchema),
+  topProviders: z.array(WidgetProviderShareSchema),
+  activityLast7d: WidgetActivitySummarySchema,
+  machinesOnline: z.number().int().nonnegative(),
+  machinesTotal: z.number().int().nonnegative(),
+  quotaSeries: z.array(QuotaWindowSeries),
+});
+export type WidgetPayload = z.infer<typeof WidgetPayloadSchema>;
+
+export const HealthResponseSchema = z.object({
+  status: z.literal("ok"),
+  version: z.string(),
+  uptimeSeconds: z.number().nonnegative(),
+  machinesCount: z.number().int().nonnegative(),
+  now: z.string(),
+});
+export type HealthResponse = z.infer<typeof HealthResponseSchema>;
+
+/** Formats an epoch millisecond timestamp as a UTC hourly bucket (`YYYY-MM-DDTHH`). */
+export function formatUtcHourBucket(epochMs: number): string {
+  const d = new Date(epochMs);
+  const year = d.getUTCFullYear();
+  const month = String(d.getUTCMonth() + 1).padStart(2, "0");
+  const day = String(d.getUTCDate()).padStart(2, "0");
+  const hour = String(d.getUTCHours()).padStart(2, "0");
+  return `${year}-${month}-${day}T${hour}`;
+}
+
+/** Parses a UTC hourly bucket (`YYYY-MM-DDTHH`) back into its epoch ms start. */
+export function parseUtcHourBucketMs(bucket: string): number {
+  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2})$/.exec(bucket);
+  if (!match) {
+    throw new Error(`Invalid UTC hour bucket: ${bucket}`);
+  }
+  return Date.UTC(
+    Number(match[1]),
+    Number(match[2]) - 1,
+    Number(match[3]),
+    Number(match[4]),
+    0,
+    0,
+    0,
+  );
+}
+
+/** Floors an epoch timestamp to the start of its UTC hour. */
+export function floorToUtcHourMs(epochMs: number): number {
+  const HOUR_MS = 60 * 60 * 1000;
+  return Math.floor(epochMs / HOUR_MS) * HOUR_MS;
+}
+
+/** Ceils an epoch timestamp to the next UTC hour boundary (or returns it if already aligned). */
+export function ceilToUtcHourMs(epochMs: number): number {
+  const HOUR_MS = 60 * 60 * 1000;
+  return Math.ceil(epochMs / HOUR_MS) * HOUR_MS;
+}
+
+/** Validates whether an IANA timezone string is accepted by Intl.DateTimeFormat. */
+export function isValidTimeZone(tz: string): boolean {
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: tz });
+    return true;
+  } catch {
+    return false;
+  }
+}

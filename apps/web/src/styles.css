@@ -1,0 +1,110 @@
+:root {
+  --tt-surface-0: #09090b;
+  --tt-surface-1: #111114;
+  --tt-surface-2: #1c1c21;
+  --tt-fg: #fafafa;
+  --tt-fg-muted: #a1a1aa;
+  --tt-border: #27272a;
+  --tt-accent: #2596ff;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  min-height: 100%;
+  background: var(--tt-surface-0);
+  color: var(--tt-fg);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, "Helvetica Neue", Arial, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+body.tt-transparent,
+body.tt-transparent #root {
+  background: transparent !important;
+}
+
+.tt-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--tt-border);
+  background: var(--tt-surface-1);
+  color: var(--tt-fg);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.tt-btn:hover {
+  background: var(--tt-surface-2);
+}
+
+.tt-btn-primary {
+  background: var(--tt-accent);
+  border-color: var(--tt-accent);
+  color: #ffffff;
+}
+
+.tt-btn-primary:hover {
+  filter: brightness(1.08);
+  background: var(--tt-accent);
+}
+
+.tt-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 9999px;
+  border: 1px solid var(--tt-border);
+  background: var(--tt-surface-1);
+  color: var(--tt-fg-muted);
+  font-size: 12px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.tt-pill-active {
+  background: var(--tt-surface-2);
+  color: var(--tt-fg);
+  border-color: var(--tt-accent);
+}
+
+.tt-input {
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--tt-border);
+  background: var(--tt-surface-0);
+  color: var(--tt-fg);
+  font-size: 13px;
+  font-family: inherit;
+}
+
+.tt-input:focus {
+  outline: 2px solid var(--tt-accent);
+  outline-offset: -1px;
+}
+
+.tt-code {
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  font-size: 12px;
+  background: var(--tt-surface-2);
+  border: 1px solid var(--tt-border);
+  border-radius: 8px;
+  padding: 12px;
+  overflow-x: auto;
+  color: var(--tt-fg);
+}

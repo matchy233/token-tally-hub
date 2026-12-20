@@ -1,0 +1,523 @@
+import * as NodeChildProcess from "node:child_process";
+import * as NodeFS from "node:fs/promises";
+import * as NodeOS from "node:os";
+import {
+  claudeHomes,
+  claudeLogins,
+  claudeUsageReader,
+  codexDirectories,
+  connectCodexRpc,
+  createUsageService,
+  readClaudeLimits,
+  readCodexQuotaSnapshot,
+  scanCodexRolloutRateLimits,
+  type OpenCodexRpc,
+  type UsageService,
+} from "paseo-token-tally/core";
+import { claudeLimitsToSnapshots } from "paseo-token-tally/quota";
+import { HubClientError, type HubClient } from "@token-tally/hub-client";
+import {
+  ceilToUtcHourMs,
+  type CreditRedemptionInput,
+  type IngestPayload,
+  type IngestResponse,
+  type MachineSourceMetadata,
+  type QuotaSnapshotInput,
+  type UsageProvider,
+  type UtcActivityBucket,
+  type UtcUsageBucket,
+} from "@token-tally/protocol";
+import { BackoffTracker } from "./backoff.js";
+import {
+  resolveClaudeIdentity,
+  resolveCodexIdentity,
+  resolveCursorAccountId,
+} from "./identity.js";
+import type { AgentStateStore } from "./state.js";
+
+const HOUR_MS = 60 * 60 * 1000;
+const DAY_MS = 24 * HOUR_MS;
+const AGENT_VERSION = "0.1.0";
+
+const ALL_PROVIDERS: readonly UsageProvider[] = [
+  "claude",
+  "codex",
+  "antigravity",
+  "pi",
+  "grok",
+  "muse",
+  "opencode",
+  "cursor",
+];
+
+export interface AgentCollectorConfig {
+  readonly hubClient: HubClient;
+  readonly stateStore: AgentStateStore;
+  readonly dataDir: string;
+  readonly machineName?: string;
+  readonly home?: string;
+  readonly environment?: NodeJS.ProcessEnv;
+  /** Number of trailing UTC hours scanned on each periodic tick (default 48). */
+  readonly lookbackHours?: number;
+  /** Initial backfill window in days on first run (default 30). */
+  readonly backfillDays?: number;
+  /** Explicit opt-in for Cursor remote dashboard requests (P1-5; default false). */
+  readonly enableCursorRemote?: boolean;
+  /** Explicit opt-in for active Claude quota polling via Hub lease (P1-5; default false). */
+  readonly pollClaudeQuota?: boolean;
+  /** Explicit opt-in for active Codex `codex app-server` quota polling via Hub lease (P1-5; default false). */
+  readonly pollCodexQuota?: boolean;
+  /** Lease TTL in seconds for active quota polling (default 300). */
+  readonly leaseTtlSeconds?: number;
+  readonly now?: () => number;
+  readonly logger?: Pick<Console, "log" | "warn" | "error">;
+  /** Optional injection hooks for testing. */
+  readonly usageService?: UsageService;
+  readonly openCodexRpc?: OpenCodexRpc;
+}
+
+function defaultOpenCodexRpc(): Promise<Awaited<ReturnType<typeof connectCodexRpc>>> {
+  const child = NodeChildProcess.spawn("codex", ["app-server"], {
+    stdio: ["pipe", "pipe", "ignore"],
+    windowsHide: true,
+  });
+  return connectCodexRpc({
+    stdin: child.stdin,
+    stdout: child.stdout,
+    close: async () => {
+      if (!child.killed) child.kill();
+    },
+  });
+}
+
+function createDisabledFetchApi(): (url: string, init: RequestInit) => Promise<Response> {
+  return async () =>
+    new Response(
+      JSON.stringify({
+        error: "Cursor remote fetch disabled (pass --enable-cursor-remote to opt in)",
+      }),
+      { status: 403, headers: { "Content-Type": "application/json" } },
+    );
+}
+
+async function readLocalClaudeEmail(accountConfigPath: string): Promise<string | null> {
+  try {
+    const raw = JSON.parse(await NodeFS.readFile(accountConfigPath, "utf8")) as {
+      oauthAccount?: { emailAddress?: unknown };
+    };
+    const email = raw.oauthAccount?.emailAddress;
+    return typeof email === "string" && email.includes("@") ? email.trim().toLowerCase() : null;
+  } catch {
+    return null;
+  }
+}
+
+async function defaultFetchJson(url: string): Promise<unknown> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15_000);
+  try {
+    const res = await fetch(url, { signal: controller.signal });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return await res.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export interface CollectTickResult {
+  readonly skippedBackoff?: boolean;
+  readonly ingestResponse?: IngestResponse;
+  readonly usageBucketCount: number;
+  readonly activityBucketCount: number;
+  readonly quotaSnapshotCount: number;
+}
+
+export class AgentCollector {
+  private readonly hubClient: HubClient;
+  private readonly stateStore: AgentStateStore;
+  private readonly usageService: UsageService;
+  private readonly machineName: string;
+  private readonly home: string;
+  private readonly environment: NodeJS.ProcessEnv;
+  private readonly lookbackHours: number;
+  private readonly backfillDays: number;
+  private readonly enableCursorRemote: boolean;
+  private readonly pollClaudeQuota: boolean;
+  private readonly pollCodexQuota: boolean;
+  private readonly leaseTtlSeconds: number;
+  private readonly now: () => number;
+  private readonly logger: Pick<Console, "log" | "warn" | "error">;
+  private readonly openCodexRpc: OpenCodexRpc;
+  private readonly backoff = new BackoffTracker();
+
+  constructor(config: AgentCollectorConfig) {
+    this.hubClient = config.hubClient;
+    this.stateStore = config.stateStore;
+    this.machineName = config.machineName?.trim() || NodeOS.hostname();
+    this.home = config.home ?? NodeOS.homedir();
+    this.environment = config.environment ?? process.env;
+    this.lookbackHours = Math.max(2, config.lookbackHours ?? 48);
+    this.backfillDays = Math.max(1, config.backfillDays ?? 30);
+    this.enableCursorRemote = config.enableCursorRemote ?? false;
+    this.pollClaudeQuota = config.pollClaudeQuota ?? false;
+    this.pollCodexQuota = config.pollCodexQuota ?? false;
+    this.leaseTtlSeconds = config.leaseTtlSeconds ?? 300;
+    this.now = config.now ?? (() => Date.now());
+    this.logger = config.logger ?? console;
+    this.openCodexRpc = config.openCodexRpc ?? defaultOpenCodexRpc;
+
+    this.usageService =
+      config.usageService ??
+      createUsageService({
+        home: this.home,
+        environment: this.environment,
+        dataDir: config.dataDir,
+        fetchJson: defaultFetchJson,
+        // P1-5: Block Cursor remote calls unless explicitly enabled.
+        fetchApi: this.enableCursorRemote ? undefined : createDisabledFetchApi(),
+        now: this.now,
+      });
+  }
+
+  async flush(): Promise<void> {
+    await this.usageService.flush();
+  }
+
+  /**
+   * Executes one full collection & ingest cycle.
+   * Aligns scan window to exact UTC hour boundaries (P1-1 / P1-2), resolves real account
+   * identities before requesting quota leases (P1-4), and applies backoff on errors (P1-5).
+   */
+  async collectOnce(options?: { readonly forceBackfillDays?: number }): Promise<CollectTickResult> {
+    const nowMs = this.now();
+    if (!this.backoff.canRun("hub:ingest", nowMs)) {
+      return {
+        skippedBackoff: true,
+        usageBucketCount: 0,
+        activityBucketCount: 0,
+        quotaSnapshotCount: 0,
+      };
+    }
+
+    const state = this.stateStore.get();
+    const isInitialBackfill = !state.backfilledAt || options?.forceBackfillDays !== undefined;
+    const windowHours =
+      options?.forceBackfillDays !== undefined
+        ? options.forceBackfillDays * 24
+        : isInitialBackfill
+          ? this.backfillDays * 24
+          : this.lookbackHours;
+
+    // P1-1 & P1-2: Strict UTC hour alignment so partial hours/days never overwrite full history.
+    const untilMs = ceilToUtcHourMs(nowMs);
+    const sinceMs = untilMs - windowHours * HOUR_MS;
+    const sinceUtc = new Date(sinceMs).toISOString();
+    const untilUtc = new Date(untilMs).toISOString();
+
+    const summary = await this.usageService.readSummary({
+      since: sinceUtc,
+      until: untilUtc,
+      resolution: "hour",
+      timeZone: "UTC",
+    });
+
+    const reportedProviders: UsageProvider[] = this.enableCursorRemote
+      ? [...ALL_PROVIDERS]
+      : ALL_PROVIDERS.filter((p) => p !== "cursor");
+
+    const allowedProviderSet = new Set<UsageProvider>(reportedProviders);
+
+    const usageBuckets: UtcUsageBucket[] = summary.buckets.filter(
+      (b): b is UtcUsageBucket =>
+        allowedProviderSet.has(b.provider) && /^\d{4}-\d{2}-\d{2}T\d{2}$/.test(b.bucket),
+    );
+    const activityBuckets: UtcActivityBucket[] = (summary.activityBuckets ?? []).filter(
+      (a): a is UtcActivityBucket =>
+        allowedProviderSet.has(a.provider) && /^\d{4}-\d{2}-\d{2}T\d{2}$/.test(a.bucket),
+    );
+
+    const cursorAccountId = this.enableCursorRemote
+      ? await resolveCursorAccountId(this.environment, this.home)
+      : undefined;
+
+    const sources: MachineSourceMetadata[] = summary.sources
+      .filter((s) => allowedProviderSet.has(s.provider))
+      .map((s) => ({
+        provider: s.provider,
+        sourceId: s.storeId ? `${s.provider}:${s.storeId}` : `${s.provider}:${state.machineId}`,
+        ...(s.storeId ? { storeId: s.storeId } : {}),
+        ...(s.provider === "cursor" && cursorAccountId ? { accountId: cursorAccountId } : {}),
+        status: s.status,
+        sessions: s.sessions,
+        scannedFiles: s.scannedFiles,
+        message: s.message,
+      }));
+
+    // Collect quota snapshots (passive Codex rollout + optional lease-coordinated live polling).
+    const quotaSnapshots: QuotaSnapshotInput[] = [];
+    const creditRedemptions: CreditRedemptionInput[] = [];
+
+    const codexDirs = codexDirectories(this.environment, this.home);
+    const codexIdentity = await resolveCodexIdentity({
+      codexDirs,
+      machineId: state.machineId,
+    });
+
+    // Passive Codex rollout scanning (local read-only, zero network calls).
+    try {
+      const passiveSinceMs = nowMs - (isInitialBackfill ? Math.min(this.backfillDays, 30) : 2) * DAY_MS;
+      const passiveSnapshots = await scanCodexRolloutRateLimits({
+        environment: this.environment,
+        home: this.home,
+        sinceMs: passiveSinceMs,
+        accountKey: codexIdentity.accountKey,
+      });
+      for (const snap of passiveSnapshots) {
+        quotaSnapshots.push({
+          ...snap,
+          accountKey: codexIdentity.accountKey,
+          accountLabel: codexIdentity.accountLabel,
+        });
+      }
+    } catch (error) {
+      this.logger.warn("[agent] Passive Codex rollout scan failed:", error);
+    }
+
+    // Optional active Codex CLI polling (P1-4: identity resolved first, lease checked before spawn).
+    if (this.pollCodexQuota && this.backoff.canRun(`quota:codex:${codexIdentity.accountKey}`, nowMs)) {
+      await this.tryPollCodexQuota(state.machineId, codexIdentity.accountKey, nowMs, quotaSnapshots);
+    }
+
+    // Optional active Claude quota polling (P1-5: lease key never leaks raw directory paths).
+    if (this.pollClaudeQuota) {
+      await this.tryPollClaudeQuotas(state.machineId, nowMs, quotaSnapshots);
+    }
+
+    const seq = this.stateStore.nextSeq();
+    const reportedTimeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+
+    const payload: IngestPayload = {
+      schemaVersion: 1,
+      machineId: state.machineId,
+      machineName: this.machineName,
+      platform: process.platform,
+      agentVersion: AGENT_VERSION,
+      seq,
+      sentAt: new Date(nowMs).toISOString(),
+      reportedTimeZone,
+      coverage: {
+        sinceUtc,
+        untilUtc,
+        complete: true,
+      },
+      providers: reportedProviders,
+      usageBuckets,
+      activityBuckets,
+      ...(summary.projects ? { projects: summary.projects } : {}),
+      sources,
+      quotaSnapshots,
+      creditRedemptions,
+    };
+
+    try {
+      const response = await this.hubClient.ingest(payload);
+      this.backoff.recordSuccess("hub:ingest");
+      if (isInitialBackfill) {
+        this.stateStore.markBackfilled(new Date(nowMs).toISOString());
+      }
+      return {
+        ingestResponse: response,
+        usageBucketCount: usageBuckets.length,
+        activityBucketCount: activityBuckets.length,
+        quotaSnapshotCount: quotaSnapshots.length,
+      };
+    } catch (error) {
+      if (error instanceof HubClientError) {
+        const kind =
+          error.code === "auth"
+            ? "auth"
+            : error.code === "rate_limited"
+              ? "rate_limited"
+              : "transient";
+        const delayMs = this.backoff.recordFailure(
+          "hub:ingest",
+          kind,
+          nowMs,
+          error.retryAfterSeconds,
+        );
+        this.logger.error(
+          `[agent] Hub ingest failed (${error.code}); backing off for ${Math.round(delayMs / 1000)}s: ${error.message}`,
+        );
+      } else {
+        const delayMs = this.backoff.recordFailure("hub:ingest", "transient", nowMs);
+        this.logger.error(
+          `[agent] Hub ingest failed; backing off for ${Math.round(delayMs / 1000)}s:`,
+          error,
+        );
+      }
+      throw error;
+    }
+  }
+
+  private async tryPollCodexQuota(
+    machineId: string,
+    accountKey: string,
+    nowMs: number,
+    out: QuotaSnapshotInput[],
+  ): Promise<void> {
+    const backoffKey = `quota:codex:${accountKey}`;
+    try {
+      const lease = await this.hubClient.acquireLease({
+        provider: "codex",
+        accountKey,
+        machineId,
+        ttlSeconds: this.leaseTtlSeconds,
+      });
+      if (!lease.granted) return;
+
+      const live = await readCodexQuotaSnapshot(this.openCodexRpc, nowMs);
+      for (const snap of live.snapshots) {
+        out.push({
+          ...snap,
+          // Unify live CLI key with passive rollout key when identified.
+          accountKey: snap.accountKey === "codex-local" ? accountKey : snap.accountKey,
+        });
+      }
+      this.backoff.recordSuccess(backoffKey);
+    } catch (error) {
+      const delayMs = this.backoff.recordFailure(backoffKey, "transient", nowMs);
+      this.logger.warn(
+        `[agent] Active Codex quota poll failed; backing off ${Math.round(delayMs / 1000)}s:`,
+        error instanceof Error ? error.message : error,
+      );
+    }
+  }
+
+  private async tryPollClaudeQuotas(
+    machineId: string,
+    nowMs: number,
+    out: QuotaSnapshotInput[],
+  ): Promise<void> {
+    try {
+      const homes = await claudeHomes({ environment: this.environment, home: this.home });
+      const logins = claudeLogins(this.home, homes);
+      const readUsage = claudeUsageReader({
+        platform: process.platform,
+        now: this.now,
+        version: async () => "2.1.0",
+        readText: async (filePath) => {
+          try {
+            return await NodeFS.readFile(filePath, "utf8");
+          } catch {
+            return null;
+          }
+        },
+        fetch: globalThis.fetch,
+      });
+      for (const login of logins) {
+        const localEmail = await readLocalClaudeEmail(login.accountConfigPath);
+        const identity = resolveClaudeIdentity({
+          email: localEmail,
+          configDir: login.configDir,
+          machineId,
+        });
+        const backoffKey = `quota:claude:${identity.accountKey}`;
+        if (!this.backoff.canRun(backoffKey, nowMs)) continue;
+
+        try {
+          const lease = await this.hubClient.acquireLease({
+            provider: "claude",
+            accountKey: identity.accountKey,
+            machineId,
+            ttlSeconds: this.leaseTtlSeconds,
+          });
+          if (!lease.granted) continue;
+
+          const limits = await readClaudeLimits([login], readUsage);
+          const snapshots = claudeLimitsToSnapshots(limits, nowMs).map((snap) => ({
+            ...snap,
+            accountKey: identity.accountKey,
+            accountLabel: identity.accountLabel,
+          }));
+          out.push(...snapshots);
+          this.backoff.recordSuccess(backoffKey);
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : String(error);
+          const kind = msg.includes("429")
+            ? "rate_limited"
+            : msg.includes("401") || msg.includes("403")
+              ? "auth"
+              : "transient";
+          const delayMs = this.backoff.recordFailure(backoffKey, kind, nowMs);
+          this.logger.warn(
+            `[agent] Active Claude quota poll failed for ${identity.accountLabel}; backing off ${Math.round(delayMs / 1000)}s: ${msg}`,
+          );
+        }
+      }
+    } catch (error) {
+      this.logger.warn("[agent] Claude login discovery failed:", error);
+    }
+  }
+}
+
+export interface AgentLoopHandle {
+  stop(): Promise<void>;
+}
+
+/**
+ * Non-overlapping scheduler (P2-2): schedules the next tick only AFTER the current tick settles.
+ */
+export function startAgentLoop(
+  collector: AgentCollector,
+  intervalMs: number,
+  logger: Pick<Console, "log" | "warn" | "error"> = console,
+): AgentLoopHandle {
+  let stopped = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let inFlight: Promise<void> | null = null;
+
+  const scheduleNext = () => {
+    if (stopped) return;
+    timer = setTimeout(() => {
+      timer = null;
+      runTick();
+    }, intervalMs);
+  };
+
+  const runTick = () => {
+    if (stopped) return;
+    inFlight = (async () => {
+      try {
+        const res = await collector.collectOnce();
+        if (res.skippedBackoff) {
+          logger.log("[agent] Tick skipped due to active backoff.");
+        } else {
+          logger.log(
+            `[agent] Synced seq=${res.ingestResponse?.seq ?? "?"} usageBuckets=${res.usageBucketCount} activityBuckets=${res.activityBucketCount} quotaSnapshots=${res.quotaSnapshotCount}`,
+          );
+        }
+      } catch {
+        // Error already logged with backoff details inside collectOnce.
+      } finally {
+        inFlight = null;
+        scheduleNext();
+      }
+    })();
+  };
+
+  runTick();
+
+  return {
+    async stop() {
+      stopped = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (inFlight) {
+        await inFlight;
+      }
+      await collector.flush();
+    },
+  };
+}

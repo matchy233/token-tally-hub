@@ -1,0 +1,24 @@
+services:
+  hub:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile
+    container_name: token-tally-hub
+    restart: unless-stopped
+    ports:
+      # P0-2: Bind loopback on the host by default; place behind a reverse proxy or Tailscale for LAN/WAN access.
+      - "127.0.0.1:8787:8787"
+    environment:
+      HUB_HOST: "0.0.0.0"
+      HUB_PORT: "8787"
+      HUB_DATA_DIR: "/data"
+      # Required whenever HUB_HOST is non-loopback (split write vs read tokens):
+      HUB_INGEST_TOKEN: "${HUB_INGEST_TOKEN:?Set HUB_INGEST_TOKEN in .env}"
+      HUB_READ_TOKEN: "${HUB_READ_TOKEN:?Set HUB_READ_TOKEN in .env}"
+      HUB_CORS_ORIGINS: "${HUB_CORS_ORIGINS:-}"
+      HUB_RETENTION_DAYS: "${HUB_RETENTION_DAYS:-180}"
+    volumes:
+      - hub-data:/data
+
+volumes:
+  hub-data:
