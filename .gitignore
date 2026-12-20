@@ -9,3 +9,15 @@ coverage/
 *.db-wal
 .DS_Store
 Thumbs.db
+
+# .NET / WinUI 3 (apps/widget-win)
+apps/widget-win/bin/
+apps/widget-win/obj/
+apps/widget-win/.vs/
+*.wpkg
+
+# Xcode / Swift (apps/widget-macos)
+apps/widget-macos/.build/
+apps/widget-macos/DerivedData/
+apps/widget-macos/*.xcodeproj/
+*.xcuserstate

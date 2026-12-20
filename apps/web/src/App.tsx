@@ -4,10 +4,18 @@ import { loadWebSettings, saveWebSettings, type WebSettings } from "./settings.j
 import { applyThemeCssVars, resolveTheme, type ThemePreference } from "./theme.js";
 import { WidgetPage } from "./WidgetPage.js";
 
+declare global {
+  interface Window {
+    __TOKEN_TALLY_WIDGET_TOKEN__?: string;
+    __TOKEN_TALLY_WIDGET_HUB_URL__?: string;
+  }
+}
+
 export function App() {
   const [settings, setSettings] = useState<WebSettings>(() => loadWebSettings());
   const [pathname, setPathname] = useState<string>(() => window.location.pathname);
   const [systemTick, setSystemTick] = useState(0);
+  const [hostBridgeTick, setHostBridgeTick] = useState(0);
 
   const searchParams = useMemo(() => new URLSearchParams(window.location.search), [pathname]);
   const isWidget = pathname.startsWith("/widget");
@@ -38,8 +46,13 @@ export function App() {
 
   useEffect(() => {
     const onPopState = () => setPathname(window.location.pathname);
+    const onHostConfig = () => setHostBridgeTick((n) => n + 1);
     window.addEventListener("popstate", onPopState);
-    return () => window.removeEventListener("popstate", onPopState);
+    window.addEventListener("token-tally:widget-config", onHostConfig);
+    return () => {
+      window.removeEventListener("popstate", onPopState);
+      window.removeEventListener("token-tally:widget-config", onHostConfig);
+    };
   }, []);
 
   const updateSettings = (next: WebSettings) => {
@@ -53,13 +66,26 @@ export function App() {
   };
 
   if (isWidget) {
+    // Re-read in-memory host bridge globals when host dispatches `token-tally:widget-config`.
+    void hostBridgeTick;
+    const bridgeToken =
+      typeof window.__TOKEN_TALLY_WIDGET_TOKEN__ === "string" &&
+      window.__TOKEN_TALLY_WIDGET_TOKEN__.length > 0
+        ? window.__TOKEN_TALLY_WIDGET_TOKEN__
+        : undefined;
+    const bridgeHubUrl =
+      typeof window.__TOKEN_TALLY_WIDGET_HUB_URL__ === "string" &&
+      window.__TOKEN_TALLY_WIDGET_HUB_URL__.length > 0
+        ? window.__TOKEN_TALLY_WIDGET_HUB_URL__
+        : undefined;
+
     return (
       <WidgetPage
         theme={theme}
         settings={settings}
         transparent={transparent}
-        tokenOverride={searchParams.get("token") ?? undefined}
-        hubUrlOverride={searchParams.get("hubUrl") ?? undefined}
+        tokenOverride={bridgeToken ?? searchParams.get("token") ?? undefined}
+        hubUrlOverride={bridgeHubUrl ?? searchParams.get("hubUrl") ?? undefined}
       />
     );
   }

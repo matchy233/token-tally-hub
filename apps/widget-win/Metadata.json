@@ -1,0 +1,15 @@
+{
+  "Name": "Token Tally",
+  "LocalisedName": {
+    "en-US": "Token Tally",
+    "zh-CN": "Token Tally 用量挂件"
+  },
+  "Description": "Self-hosted AI token spend, 14-day trend, and plan quota drawdown widget powered by Token Tally Hub.",
+  "LocalisedDescription": {
+    "en-US": "Self-hosted AI token spend, 14-day trend, and plan quota drawdown widget powered by Token Tally Hub.",
+    "zh-CN": "连接自托管 Token Tally Hub，实时展示多机 Token 费用、趋势与 Plan Quota 消耗重置图。"
+  },
+  "Version": "0.1.0.0",
+  "Author": "Token Tally",
+  "License": "MIT"
+}

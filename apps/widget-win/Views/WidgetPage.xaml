@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="utf-8"?>
+<widget:WidgetPageBase
+    x:Class="TokenTallyWidget.Views.WidgetPage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:widget="using:BeWidgets.Widget"
+    xmlns:controls="using:Microsoft.UI.Xaml.Controls">
+    <Border
+        x:Name="RootBorder"
+        CornerRadius="14"
+        Background="Transparent"
+        BorderThickness="0">
+        <Grid>
+            <controls:WebView2
+                x:Name="WidgetWebView"
+                DefaultBackgroundColor="Transparent"
+                HorizontalAlignment="Stretch"
+                VerticalAlignment="Stretch" />
+
+            <StackPanel
+                x:Name="ErrorOverlay"
+                Visibility="Collapsed"
+                VerticalAlignment="Center"
+                HorizontalAlignment="Center"
+                Padding="16"
+                Spacing="8"
+                Background="#CC09090B"
+                CornerRadius="12">
+                <TextBlock
+                    Text="Token Tally Hub Unreachable"
+                    FontSize="13"
+                    FontWeight="SemiBold"
+                    Foreground="#F4F4F5"
+                    HorizontalAlignment="Center" />
+                <TextBlock
+                    x:Name="ErrorMessageText"
+                    FontSize="11"
+                    Foreground="#A1A1AA"
+                    TextWrapping="Wrap"
+                    MaxWidth="280"
+                    TextAlignment="Center" />
+                <Button
+                    Content="Retry"
+                    Click="RetryButton_Click"
+                    HorizontalAlignment="Center" />
+            </StackPanel>
+        </Grid>
+    </Border>
+</widget:WidgetPageBase>

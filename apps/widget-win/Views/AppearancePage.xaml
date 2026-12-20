@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Page
+    x:Class="TokenTallyWidget.Views.AppearancePage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:widget="using:BeWidgets.Widget">
+    <ScrollViewer Padding="20">
+        <StackPanel Spacing="12" MaxWidth="520" HorizontalAlignment="Left">
+            <TextBlock Text="Appearance" FontSize="18" FontWeight="SemiBold" />
+
+            <widget:ColorSettingsControl
+                x:Name="BackgroundColorControl"
+                Header="Container Background (when transparent mode is off)"
+                Color="{x:Bind Settings.Background.Color, Mode=TwoWay}" />
+
+            <widget:CornerRadiusSettingsControl
+                x:Name="CornerRadiusControl"
+                Header="Corner Radius"
+                WidgetCornerRadius="{x:Bind Settings.CornerRadius, Mode=TwoWay}" />
+
+            <widget:BorderSettingsControl
+                x:Name="BorderControl"
+                Header="Outer Border"
+                WidgetBorder="{x:Bind Settings.Border, Mode=TwoWay}" />
+        </StackPanel>
+    </ScrollViewer>
+</Page>

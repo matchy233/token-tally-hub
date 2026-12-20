@@ -9,6 +9,8 @@ Self-hosted multi-machine usage, cost, tool/MCP/skill/subagent activity, and pla
 - **`apps/hub`** — Node 24 HTTP server + `node:sqlite` storage (sharing one database with `paseo-token-tally/quota`'s `QuotaHistoryStore`), split ingest/read tokens, timezone-aware aggregation, multi-machine deduplication, periodic retention pruning, and static SPA/PWA hosting.
 - **`apps/agent`** — Standalone multi-machine collector daemon (reusing `paseo-token-tally/core`), UTC hour-aligned snapshots with monotonic `seq`, non-overlapping scheduling, per-account quota lease coordination, and exponential backoff.
 - **`apps/web`** — Installable PWA Web Dashboard (`/`) and embeddable frameless widget view (`/widget`) powered by Vite + `react-native-web` + `paseo-token-tally/ui`.
+- **`apps/widget-win`** — Native Windows desktop widget plugin for **BeWidgets** (`.NET 8` / `WinUI 3` / `BeWidgets.Widget 1.7.5.24` / `WebView2`), packaged as `.wpkg` to stay pinned on the desktop layer (`Win+D` safe).
+- **`apps/widget-macos`** — Native macOS 14+ **SwiftUI + `WidgetKit`** desktop widget extension + settings companion app for the native macOS Desktop Widget Gallery.
 
 ## Security & Network Policy
 
@@ -55,3 +57,8 @@ docker compose -f deploy/docker/docker-compose.yml up -d --build
 ```
 
 Docker Compose binds `127.0.0.1:8787:8787` on the host by default; place behind Caddy/Nginx/Tailscale with HTTPS for remote access and PWA installation.
+
+### 4. Native Desktop Widgets
+
+- **Windows (BeWidgets `.wpkg`)**: see [`apps/widget-win/README.md`](apps/widget-win/README.md) (requires `.NET 8 SDK`, WinUI 3 unpackaged build, then BeWidgets Widget Packager).
+- **macOS (`WidgetKit`)**: see [`apps/widget-macos/README.md`](apps/widget-macos/README.md) (requires macOS 14+ & Xcode 15+; `xcodegen generate`).
