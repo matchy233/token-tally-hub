@@ -34,7 +34,6 @@ import {
 import { Icon, Modal } from "./shims/paseoUi.js";
 import type { PluginTheme } from "./shims/paseoCore.js";
 import type { ThemePreference } from "./theme.js";
-import { usePwaInstall } from "./pwa.js";
 import { resolveEffectiveHubUrl, type WebSettings } from "./settings.js";
 
 type DashboardTab = "cost" | "tokens" | "limits";
@@ -84,7 +83,6 @@ export function DashboardPage({
     typeof window !== "undefined" ? window.innerWidth : 1200,
   );
 
-  const pwa = usePwaInstall();
   const timeZone = useMemo(() => localTimeZone(), []);
   const compact = viewportWidth < 760;
 
@@ -441,18 +439,6 @@ export function DashboardPage({
                 color={theme.colors.foregroundMuted}
               />
             </button>
-
-            {pwa.canInstall ? (
-              <button
-                type="button"
-                className="tt-btn tt-btn-primary"
-                onClick={() => void pwa.install()}
-                title="Install Token Tally as an app (PWA)"
-              >
-                <Icon name="Download" size={14} color="#ffffff" />
-                <span>Install</span>
-              </button>
-            ) : null}
 
             <button
               type="button"
