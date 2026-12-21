@@ -1,0 +1,45 @@
+name: Agent binaries
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  agent:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: jdx/mise-action@v5
+
+      - run: bun install --frozen-lockfile
+
+      - name: Compile for every platform
+        run: |
+          mkdir -p release
+          for target in windows-x64-baseline darwin-arm64 darwin-x64 linux-x64-baseline linux-arm64; do
+            platform="${target%-baseline}"
+            ext=""
+            [[ "$platform" == windows-* ]] && ext=".exe"
+            bun build --compile --minify --target="bun-$target" \
+              apps/agent/src/cli.ts --outfile "release/token-tally-agent-$platform$ext"
+          done
+          (cd release && sha256sum token-tally-agent-* > SHA256SUMS)
+
+      - name: Attach to the GitHub release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --generate-notes
+          gh release upload "$GITHUB_REF_NAME" release/* --clobber
+
+      - if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: token-tally-agent
+          path: release/

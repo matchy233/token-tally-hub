@@ -8,3 +8,4 @@ brain
 apps/agent/src
 apps/widget-win
 apps/widget-macos
+.bun-cache

@@ -21,3 +21,5 @@ apps/widget-macos/.build/
 apps/widget-macos/DerivedData/
 apps/widget-macos/*.xcodeproj/
 *.xcuserstate
+release/
+.bun-cache/

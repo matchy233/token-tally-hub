@@ -11,6 +11,7 @@
     "build": "bun run --filter @token-tally/web build",
     "typecheck": "bun run --filter '*' typecheck",
     "test": "bun test",
+    "compile:agent": "bun build --compile --minify apps/agent/src/cli.ts --outfile release/token-tally-agent",
     "dev:hub": "bun run --filter @token-tally/hub dev",
     "dev:agent": "bun run --filter @token-tally/agent dev",
     "dev:web": "bun run --filter @token-tally/web dev"
