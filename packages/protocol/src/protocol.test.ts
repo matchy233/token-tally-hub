@@ -6,6 +6,7 @@ import {
   IngestPayloadSchema,
   LeaseRequestSchema,
   parseUtcHourBucketMs,
+  sanitizeRemoteUrl,
 } from "./index.js";
 
 describe("protocol schemas", () => {
@@ -103,5 +104,19 @@ describe("protocol schemas", () => {
     ).toBe(false);
     expect(hasIncompleteSource({ status: "ok", message: null })).toBe(false);
     expect(hasIncompleteSource({ status: "missing", message: null })).toBe(false);
+  });
+
+  it("strips embedded credentials, query, and fragment from remote URLs", () => {
+    expect(sanitizeRemoteUrl("https://alice:ghp_secret@github.com/org/repo.git?x=1#top")).toBe(
+      "https://github.com/org/repo.git",
+    );
+    expect(sanitizeRemoteUrl("https://ghp_only@github.com/org/repo.git")).toBe(
+      "https://github.com/org/repo.git",
+    );
+    expect(sanitizeRemoteUrl("ssh://git:pw@github.com/org/repo.git")).toBe(
+      "ssh://git@github.com/org/repo.git",
+    );
+    expect(sanitizeRemoteUrl("git:pw@github.com:org/repo.git")).toBe("git@github.com:org/repo.git");
+    expect(sanitizeRemoteUrl(null)).toBeNull();
   });
 });

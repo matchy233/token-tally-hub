@@ -420,3 +420,26 @@ export function isValidTimeZone(tz: string): boolean {
     return false;
   }
 }
+
+/** Strips embedded credentials, query strings, and fragments from a Git remote URL. */
+export function sanitizeRemoteUrl(remote: string | null): string | null {
+  if (remote === null) return null;
+  const trimmed = remote.trim();
+  const schemeMatch = /^([a-z][a-z0-9+.-]*):\/\/([^?#]*)/i.exec(trimmed);
+  if (schemeMatch !== null) {
+    const scheme = schemeMatch[1]!;
+    const body = schemeMatch[2]!;
+    const slash = body.indexOf("/");
+    const authority = slash === -1 ? body : body.slice(0, slash);
+    const path = slash === -1 ? "" : body.slice(slash);
+    const at = authority.lastIndexOf("@");
+    if (at === -1) return `${scheme}://${body}`;
+    const user = authority.slice(0, at).split(":", 1)[0] ?? "";
+    const host = authority.slice(at + 1);
+    const keepUser = scheme.toLowerCase() === "ssh" && user ? `${user}@` : "";
+    return `${scheme}://${keepUser}${host}${path}`;
+  }
+  const scp = /^([^-@/\\:\s][^/\\:\s:@]*):[^@/\\:\s]*@([^@:/\\\s]+:.+)$/.exec(trimmed);
+  if (scp !== null) return `${scp[1]}@${scp[2]}`;
+  return trimmed;
+}

@@ -24,6 +24,7 @@ import {
   HUB_SCHEMA_VERSION,
   ceilToUtcHourMs,
   hasIncompleteSource,
+  sanitizeRemoteUrl,
   type CreditRedemptionInput,
   type IngestPayload,
   type IngestResponse,
@@ -479,7 +480,16 @@ export class AgentCollector {
       providers: reportedProviders,
       usageBuckets,
       activityBuckets,
-      ...(summary.projects ? { projects: summary.projects } : {}),
+      ...(summary.projects
+        ? {
+            projects: Object.fromEntries(
+              Object.entries(summary.projects).map(([key, project]) => [
+                key,
+                { ...project, remote: sanitizeRemoteUrl(project.remote) },
+              ]),
+            ),
+          }
+        : {}),
       ...(summary.sessionPresence ? { sessionHours } : {}),
       ...(summary.agents ? { agents } : {}),
       ...(limits ? { limits } : {}),

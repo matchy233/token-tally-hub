@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import { createPortal } from "react-dom";
 import { ScrollView, TextInput as RNTextInput, type TextInputProps } from "react-native-web";
 import {
@@ -186,15 +186,62 @@ interface ModalProps {
   readonly children?: ReactNode;
 }
 
+const FOCUSABLE_SELECTOR =
+  'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+function focusableInside(container: HTMLElement): HTMLElement[] {
+  return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
+    (el) => el.tabIndex >= 0 && !el.hasAttribute("inert") && el.getClientRects().length > 0,
+  );
+}
+
 function ModalBase({ open, onOpenChange, title, icon, children }: ModalProps) {
+  const cardRef = useRef<HTMLDivElement>(null);
+  const onOpenChangeRef = useRef(onOpenChange);
+  onOpenChangeRef.current = onOpenChange;
+
   useEffect(() => {
-    if (!open) return;
+    if (!open || typeof document === "undefined") return;
+    const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const card = cardRef.current;
+    if (card && !card.contains(document.activeElement)) {
+      card.focus({ preventScroll: true });
+    }
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onOpenChange?.(false);
+      if (e.key === "Escape") {
+        if (e.defaultPrevented) return;
+        e.preventDefault();
+        onOpenChangeRef.current?.(false);
+        return;
+      }
+      if (e.key !== "Tab" || !cardRef.current) return;
+      const focusables = focusableInside(cardRef.current);
+      if (focusables.length === 0) {
+        e.preventDefault();
+        cardRef.current.focus({ preventScroll: true });
+        return;
+      }
+      const first = focusables[0]!;
+      const last = focusables[focusables.length - 1]!;
+      const active = document.activeElement;
+      if (e.shiftKey) {
+        if (active === first || active === cardRef.current || !cardRef.current.contains(active)) {
+          e.preventDefault();
+          last.focus();
+        }
+      } else if (active === last || !cardRef.current.contains(active)) {
+        e.preventDefault();
+        first.focus();
+      }
     };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, onOpenChange]);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      if (previousFocus?.isConnected) {
+        previousFocus.focus({ preventScroll: true });
+      }
+    };
+  }, [open]);
 
   if (!open) return null;
 
@@ -219,6 +266,8 @@ function ModalBase({ open, onOpenChange, title, icon, children }: ModalProps) {
       }}
     >
       <div
+        ref={cardRef}
+        tabIndex={-1}
         onClick={(e) => e.stopPropagation()}
         style={{
           display: "flex",
@@ -227,6 +276,7 @@ function ModalBase({ open, onOpenChange, title, icon, children }: ModalProps) {
           maxWidth: 560,
           maxHeight: "85dvh",
           overflow: "hidden",
+          outline: "none",
           borderRadius: 16,
           border: "1px solid var(--tt-border)",
           backgroundColor: "color-mix(in srgb, var(--tt-surface-1) 92%, transparent)",

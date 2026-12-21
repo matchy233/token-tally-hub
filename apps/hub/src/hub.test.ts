@@ -1138,4 +1138,39 @@ describe("Hub HTTP server split-token auth & end-to-end client", () => {
       store.close();
     }
   });
+
+  it("strips credentials from uploaded project remotes before storing and serving", () => {
+    const store = new HubStore({ dbPath: ":memory:", retentionDays: 180 });
+    try {
+      const nowMs = Date.parse("2026-12-20T12:00:00.000Z");
+      store.ingest(
+        makeIngest({
+          projects: {
+            "git:github.com/acme/demo": {
+              name: "demo",
+              root: null,
+              remote: "https://alice:ghp_secret@github.com/acme/demo.git?token=1",
+              sessions: 1,
+            },
+          },
+        }),
+        nowMs,
+      );
+      const usage = store.queryMachineUsage(
+        {
+          machineId: "pc-1",
+          since: "2026-12-19T00:00:00.000Z",
+          until: "2026-12-21T00:00:00.000Z",
+          resolution: "hour",
+          timeZone: "UTC",
+        },
+        nowMs,
+      );
+      expect(usage?.projects?.["git:github.com/acme/demo"]?.remote).toBe(
+        "https://github.com/acme/demo.git",
+      );
+    } finally {
+      store.close();
+    }
+  });
 });

@@ -6,6 +6,7 @@ import {
   HUB_SCHEMA_VERSION,
   hasIncompleteSource,
   parseUtcHourBucketMs,
+  sanitizeRemoteUrl,
   type ActivityBucket,
   type ActivityKind,
   type DashboardPayload,
@@ -753,7 +754,7 @@ export class HubStore {
         key,
         proj.name,
         proj.root ?? null,
-        proj.remote ?? null,
+        sanitizeRemoteUrl(proj.remote ?? null),
         proj.sessions ?? 0,
         nowMs,
       );
@@ -1381,9 +1382,10 @@ export class HubStore {
 
   private loadProjects(machineId?: string): RawProjectRow[] {
     const where = machineId ? "WHERE machine_id = ?" : "";
-    return this.db
+    const rows = this.db
       .prepare(`SELECT machine_id, project_key, name, root, remote, sessions FROM machine_projects ${where}`)
       .all(...(machineId ? [machineId] : [])) as unknown as RawProjectRow[];
+    return rows.map((row) => ({ ...row, remote: sanitizeRemoteUrl(row.remote) }));
   }
 
   /** One machine's figures for the window the Usage screen asks for; null for an unknown machine. */
