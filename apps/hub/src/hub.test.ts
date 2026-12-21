@@ -1,3 +1,7 @@
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "bun:test";
 import { createHubClient } from "@token-tally/hub-client";
 import type { IngestPayload } from "@token-tally/protocol";
@@ -634,6 +638,382 @@ describe("HubStore correctness (P1-1..P1-4, P2-1)", () => {
     expect(summary?.activityBuckets?.[0]?.calls).toBe(12);
     expect(summary?.sources[0]?.status).toBe("failed");
     expect(summary?.sources[0]?.sessions).toBe(1);
+  });
+
+  it("persists activity token estimates, durationCount, usage speed costs, and mixed legacy pricedCachedInputTokens", () => {
+    const store = openStore();
+    const nowMs = Date.parse("2026-12-19T20:00:00.000Z");
+    const baseUsage = makeIngest().usageBuckets[0]!;
+
+    // Hour 10: legacy agent omits pricedCachedInputTokens (SQL NULL) with 500 cached tokens.
+    // Hour 11: new agent sends explicit pricedCachedInputTokens: 0 with 200 cached tokens + speed costs.
+    // Hour 12: another model has only legacy rows (must keep pricedCachedInputTokens omitted).
+    // Hour 13: another model has only explicit-zero rows (must preserve pricedCachedInputTokens: 0).
+    const res = store.ingest(
+      makeIngest({
+        seq: 1,
+        usageBuckets: [
+          { ...baseUsage, bucket: "2026-12-19T10", model: "mixed-a" },
+          {
+            ...baseUsage,
+            bucket: "2026-12-19T11",
+            model: "mixed-a",
+            totals: { ...baseUsage.totals, cachedInputTokens: 200 },
+            pricedCachedInputTokens: 0,
+            fastCostUsd: 0.4,
+            ultrafastCostUsd: 0.1,
+            speedPremiumUsd: 0.25,
+          },
+          // Reverse order: new explicit 0 first, legacy NULL second -> same mixed sum (500)
+          {
+            ...baseUsage,
+            bucket: "2026-12-19T10",
+            model: "mixed-b",
+            totals: { ...baseUsage.totals, cachedInputTokens: 200 },
+            pricedCachedInputTokens: 0,
+          },
+          { ...baseUsage, bucket: "2026-12-19T11", model: "mixed-b" },
+          { ...baseUsage, bucket: "2026-12-19T12", model: "legacy-only" },
+          {
+            ...baseUsage,
+            bucket: "2026-12-19T13",
+            model: "zero-only",
+            pricedCachedInputTokens: 0,
+          },
+        ],
+        activityBuckets: [
+          {
+            bucket: "2026-12-19T10",
+            provider: "claude",
+            kind: "tool",
+            name: "read_file",
+            calls: 4,
+            errors: 0,
+            durationMs: 600,
+            durationCount: 2,
+            estInputTokens: 320,
+            estOutputTokens: 1800,
+          },
+          {
+            bucket: "2026-12-19T11",
+            provider: "claude",
+            kind: "tool",
+            name: "read_file",
+            calls: 2,
+            errors: 1,
+            durationMs: 400,
+            durationCount: 1,
+            estInputTokens: 80,
+            estOutputTokens: 200,
+          },
+        ],
+      }),
+      nowMs,
+    );
+    expect(res.hubSchemaVersion).toBe(2);
+
+    const daily = store.queryMachineUsage(
+      {
+        machineId: "pc-1",
+        since: "2026-12-19T00:00:00.000Z",
+        until: "2026-12-20T00:00:00.000Z",
+        resolution: "day",
+        timeZone: "UTC",
+      },
+      nowMs,
+    );
+    const byModel = new Map(daily?.buckets.map((b) => [b.model, b]));
+    expect(byModel.get("mixed-a")).toMatchObject({
+      pricedCachedInputTokens: 500,
+      fastCostUsd: 0.4,
+      ultrafastCostUsd: 0.1,
+      speedPremiumUsd: 0.25,
+    });
+    expect(byModel.get("mixed-b")?.pricedCachedInputTokens).toBe(500);
+    expect(byModel.get("legacy-only")?.pricedCachedInputTokens).toBeUndefined();
+    expect(byModel.get("zero-only")?.pricedCachedInputTokens).toBe(0);
+    expect(daily?.activityBuckets?.[0]).toMatchObject({
+      calls: 6,
+      errors: 1,
+      durationMs: 1000,
+      durationCount: 3,
+      estInputTokens: 400,
+      estOutputTokens: 2000,
+    });
+  });
+
+  it("migrates a legacy SQLite schema without losing NULL priced_cached_input_tokens", () => {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "tt-hub-migrate-"));
+    const dbPath = NodePath.join(dir, "legacy.sqlite");
+    try {
+      const legacy = new DatabaseSync(dbPath);
+      legacy.exec(`
+        CREATE TABLE machines (
+          machine_id TEXT PRIMARY KEY,
+          machine_name TEXT NOT NULL,
+          platform TEXT,
+          agent_version TEXT,
+          reported_time_zone TEXT,
+          last_seen_ms INTEGER NOT NULL,
+          last_seq INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE usage_buckets (
+          machine_id TEXT NOT NULL,
+          provider TEXT NOT NULL,
+          bucket_utc TEXT NOT NULL,
+          bucket_ms INTEGER NOT NULL,
+          model TEXT NOT NULL,
+          project TEXT NOT NULL DEFAULT '',
+          agent TEXT NOT NULL DEFAULT '',
+          uncached_input_tokens INTEGER NOT NULL,
+          cached_input_tokens INTEGER NOT NULL,
+          cache_creation_tokens INTEGER NOT NULL,
+          output_tokens INTEGER NOT NULL,
+          reasoning_tokens INTEGER NOT NULL,
+          cost_usd REAL NOT NULL,
+          cost_input REAL NOT NULL,
+          cost_cache_read REAL NOT NULL,
+          cost_cache_write REAL NOT NULL,
+          cost_output REAL NOT NULL,
+          cache_savings_usd REAL NOT NULL,
+          records INTEGER NOT NULL,
+          unpriced_records INTEGER NOT NULL,
+          unpriced_tokens INTEGER NOT NULL DEFAULT 0,
+          PRIMARY KEY (machine_id, provider, bucket_utc, model, project, agent)
+        );
+        CREATE TABLE activity_buckets (
+          machine_id TEXT NOT NULL,
+          provider TEXT NOT NULL,
+          bucket_utc TEXT NOT NULL,
+          bucket_ms INTEGER NOT NULL,
+          project TEXT NOT NULL DEFAULT '',
+          agent TEXT NOT NULL DEFAULT '',
+          kind TEXT NOT NULL,
+          namespace TEXT NOT NULL DEFAULT '',
+          name TEXT NOT NULL,
+          calls INTEGER NOT NULL,
+          errors INTEGER NOT NULL,
+          duration_ms INTEGER NOT NULL DEFAULT 0,
+          PRIMARY KEY (machine_id, provider, bucket_utc, project, agent, kind, namespace, name)
+        );
+        INSERT INTO machines VALUES ('pc-1', 'Old PC', 'win32', '0.3.0', 'UTC', 1797700000000, 1);
+        INSERT INTO usage_buckets VALUES (
+          'pc-1', 'claude', '2026-12-19T10', ${Date.parse("2026-12-19T10:00:00.000Z")},
+          'claude-sonnet-4-5', '', '', 1000, 500, 0, 200, 0, 0.25, 0.1, 0.05, 0, 0.1, 0.05, 3, 0, 0
+        );
+        INSERT INTO activity_buckets VALUES (
+          'pc-1', 'claude', '2026-12-19T10', ${Date.parse("2026-12-19T10:00:00.000Z")},
+          '', '', 'tool', '', 'read_file', 4, 0, 200
+        );
+      `);
+      legacy.close();
+
+      const store = new HubStore({ dbPath });
+      stores.push(store);
+      const summary = store.queryMachineUsage(
+        {
+          machineId: "pc-1",
+          since: "2026-12-19T00:00:00.000Z",
+          until: "2026-12-20T00:00:00.000Z",
+          resolution: "hour",
+          timeZone: "UTC",
+        },
+        Date.parse("2026-12-19T20:00:00.000Z"),
+      );
+      expect(summary?.buckets[0]?.pricedCachedInputTokens).toBeUndefined();
+      expect(summary?.activityBuckets?.[0]?.durationCount).toBeUndefined();
+      expect(summary?.activityBuckets?.[0]?.estInputTokens).toBeUndefined();
+    } finally {
+      while (stores.length > 0) stores.pop()?.close();
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("enriches verified aggregates non-destructively when coverage.complete is false", () => {
+    const store = openStore();
+    const nowMs = Date.parse("2026-12-19T20:00:00.000Z");
+    const baseUsage = makeIngest().usageBuckets[0]!;
+    const baseAct = makeIngest().activityBuckets[0]!;
+
+    // Initial legacy data across hours 10, 11, 12 (hour 13 is empty).
+    store.ingest(
+      makeIngest({
+        seq: 1,
+        usageBuckets: [
+          { ...baseUsage, bucket: "2026-12-19T10", records: 4, costUsd: 1.0 },
+          { ...baseUsage, bucket: "2026-12-19T11", records: 6, costUsd: 2.0 },
+          { ...baseUsage, bucket: "2026-12-19T12", records: 5, costUsd: 1.5 },
+        ],
+        activityBuckets: [
+          { ...baseAct, bucket: "2026-12-19T10", calls: 5, errors: 1, durationMs: 300 },
+          { ...baseAct, bucket: "2026-12-19T11", calls: 8, errors: 0, durationMs: 400 },
+        ],
+      }),
+      nowMs,
+    );
+
+    // Non-destructive backfill (coverage.complete = false):
+    // - Hour 10: matching key & totals -> enriches parity columns in place
+    // - Hour 11: pruned local transcripts (smaller records/calls) -> MUST NOT reduce existing totals
+    // - Hour 12: changed attribution (project set) -> MUST NOT insert duplicate row for already-populated hour
+    // - Hour 13: empty hour -> inserts normally
+    // - Also sends sessionHours (inserted via INSERT OR IGNORE) without clobbering machine_sources
+    store.ingest(
+      makeIngest({
+        seq: 2,
+        coverage: {
+          sinceUtc: "2026-12-19T00:00:00.000Z",
+          untilUtc: "2026-12-19T20:00:00.000Z",
+          complete: false,
+        },
+        usageBuckets: [
+          {
+            ...baseUsage,
+            bucket: "2026-12-19T10",
+            records: 4,
+            costUsd: 1.0,
+            pricedCachedInputTokens: 450,
+            speedPremiumUsd: 0.2,
+          },
+          {
+            ...baseUsage,
+            bucket: "2026-12-19T11",
+            records: 2,
+            costUsd: 0.5,
+            pricedCachedInputTokens: 100,
+          },
+          {
+            ...baseUsage,
+            bucket: "2026-12-19T12",
+            project: "git:new-attr",
+            records: 5,
+            costUsd: 1.5,
+            pricedCachedInputTokens: 500,
+          },
+          {
+            ...baseUsage,
+            bucket: "2026-12-19T13",
+            records: 3,
+            costUsd: 0.75,
+            pricedCachedInputTokens: 300,
+          },
+        ],
+        activityBuckets: [
+          {
+            ...baseAct,
+            bucket: "2026-12-19T10",
+            calls: 5,
+            errors: 1,
+            durationMs: 300,
+            durationCount: 3,
+            estInputTokens: 250,
+            estOutputTokens: 900,
+          },
+          {
+            ...baseAct,
+            bucket: "2026-12-19T11",
+            calls: 3,
+            errors: 0,
+            durationMs: 100,
+            estInputTokens: 99,
+          },
+          {
+            ...baseAct,
+            bucket: "2026-12-19T13",
+            calls: 2,
+            errors: 0,
+            estInputTokens: 120,
+          },
+        ],
+        sessionHours: [
+          { provider: "claude", session: "hist-1", hours: ["2026-12-19T10", "2026-12-19T13"], attribution: null },
+        ],
+        sources: [
+          { provider: "claude", sourceId: "store-a", status: "ok", sessions: 0, scannedFiles: 0 },
+        ],
+      }),
+      nowMs + 60_000,
+    );
+
+    const summary = store.queryMachineUsage(
+      {
+        machineId: "pc-1",
+        since: "2026-12-19T00:00:00.000Z",
+        until: "2026-12-20T00:00:00.000Z",
+        resolution: "hour",
+        timeZone: "UTC",
+      },
+      nowMs + 60_000,
+    );
+
+    const h10 = summary?.buckets.filter((b) => b.bucket === "2026-12-19T10") ?? [];
+    const h11 = summary?.buckets.filter((b) => b.bucket === "2026-12-19T11") ?? [];
+    const h12 = summary?.buckets.filter((b) => b.bucket === "2026-12-19T12") ?? [];
+    const h13 = summary?.buckets.filter((b) => b.bucket === "2026-12-19T13") ?? [];
+
+    expect(h10).toHaveLength(1);
+    expect(h10[0]).toMatchObject({ costUsd: 1.0, records: 4, pricedCachedInputTokens: 450, speedPremiumUsd: 0.2 });
+
+    expect(h11).toHaveLength(1);
+    expect(h11[0]).toMatchObject({ costUsd: 2.0, records: 6 });
+    expect(h11[0]?.pricedCachedInputTokens).toBeUndefined();
+
+    expect(h12).toHaveLength(1);
+    expect(h12[0]).toMatchObject({ costUsd: 1.5, records: 5 });
+
+    expect(h13).toHaveLength(1);
+    expect(h13[0]).toMatchObject({ costUsd: 0.75, records: 3, pricedCachedInputTokens: 300 });
+
+    const a10 = summary?.activityBuckets?.find((a) => a.bucket === "2026-12-19T10");
+    const a11 = summary?.activityBuckets?.find((a) => a.bucket === "2026-12-19T11");
+    const a13 = summary?.activityBuckets?.find((a) => a.bucket === "2026-12-19T13");
+    expect(a10).toMatchObject({ calls: 5, durationCount: 3, estInputTokens: 250, estOutputTokens: 900 });
+    expect(a11).toMatchObject({ calls: 8 });
+    expect(a11?.estInputTokens).toBeUndefined();
+    expect(a13).toMatchObject({ calls: 2, estInputTokens: 120 });
+
+    // machine_sources was NOT overwritten by historical chunk
+    expect(summary?.sources[0]?.scannedFiles).toBe(3);
+    expect(summary?.sources[0]?.sessions).toBe(1);
+  });
+
+  it("skips incomplete providers completely on coverage.complete=false so empty hours are not polluted", () => {
+    const store = openStore();
+    const nowMs = Date.parse("2026-12-19T20:00:00.000Z");
+    store.ingest(makeIngest({ seq: 1 }), nowMs);
+    store.ingest(
+      makeIngest({
+        seq: 2,
+        coverage: {
+          sinceUtc: "2026-12-18T00:00:00.000Z",
+          untilUtc: "2026-12-19T00:00:00.000Z",
+          complete: false,
+        },
+        usageBuckets: [{ ...makeIngest().usageBuckets[0]!, bucket: "2026-12-18T10", costUsd: 0.5 }],
+        sources: [
+          {
+            provider: "claude",
+            sourceId: "store-a",
+            status: "ok",
+            sessions: 1,
+            scannedFiles: 1,
+            message: "1 path(s) could not be read; usage may be incomplete.",
+          },
+        ],
+      }),
+      nowMs + 60_000,
+    );
+    const prev = store.queryMachineUsage(
+      {
+        machineId: "pc-1",
+        since: "2026-12-18T00:00:00.000Z",
+        until: "2026-12-19T00:00:00.000Z",
+        resolution: "hour",
+        timeZone: "UTC",
+      },
+      nowMs + 60_000,
+    );
+    expect(prev?.buckets).toEqual([]);
   });
 });
 

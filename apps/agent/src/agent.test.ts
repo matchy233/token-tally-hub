@@ -349,4 +349,114 @@ describe("Agent uploads for the Hub's Usage screen", () => {
       },
     ]);
   });
+
+  it("runs a non-destructive chunked upgrade backfill only after Hub advertises schema v2 with clean sources", async () => {
+    const dataDir = makeTmpDir();
+    // Pre-seed legacy agent-state.json (has backfilledAt, no backfillVersion -> v1).
+    const stateStore = new AgentStateStore(dataDir, "legacy-pc");
+    stateStore.markBackfilled("2026-12-01T00:00:00.000Z");
+
+    const sent: IngestPayload[] = [];
+    let hubSchemaVersion: number | undefined = undefined;
+    let returnStaleOnSeq: number | null = null;
+    let sourceMessage: string | null = null;
+
+    const hub = {
+      ingest: async (payload: IngestPayload) => {
+        sent.push(payload);
+        return {
+          accepted: true,
+          stale: returnStaleOnSeq === payload.seq,
+          machineId: payload.machineId,
+          seq: payload.seq,
+          usageBucketsReplaced: 0,
+          activityBucketsReplaced: 0,
+          quotaSnapshotsRecorded: 0,
+          resetsDetected: 0,
+          serverTime: "2026-12-19T18:00:00.000Z",
+          ...(hubSchemaVersion === undefined ? {} : { hubSchemaVersion }),
+        };
+      },
+    } as unknown as HubClient;
+
+    const usageService: UsageService = {
+      readSummary: async () => ({
+        readAt: "2026-12-19T18:15:00.000Z",
+        resolution: "hour",
+        timeZone: "UTC",
+        buckets: [],
+        activityBuckets: [],
+        sessionPresence: [],
+        sources: [
+          {
+            provider: "claude",
+            status: "ok",
+            sessions: 1,
+            scannedFiles: 1,
+            message: sourceMessage,
+          },
+        ],
+        pricing: { status: "cached", fetchedAt: null, knownModels: 0 },
+        scanDurationMs: 1,
+      }),
+      flush: async () => {},
+    };
+
+    const collector = new AgentCollector({
+      hubClient: hub,
+      stateStore,
+      dataDir,
+      home: dataDir,
+      environment: {},
+      lookbackHours: 48,
+      backfillDays: 30,
+      upgradeBackfillDays: 65,
+      usageService,
+      readUsageReports: async () => null,
+      now: () => Date.parse("2026-12-19T18:15:30.000Z"),
+    });
+
+    // 1. Old Hub (no hubSchemaVersion) -> only sends 48h tick, does NOT bump backfillVersion.
+    await collector.collectOnce();
+    expect(sent).toHaveLength(1);
+    expect(sent[0]?.coverage.complete).toBe(true);
+    expect(stateStore.get().backfillVersion).toBeUndefined();
+
+    // 2. New Hub (hubSchemaVersion: 2), but unreadable path on source -> does NOT run/complete upgrade.
+    sent.length = 0;
+    hubSchemaVersion = 2;
+    sourceMessage = "1 path(s) could not be read; usage may be incomplete.";
+    await collector.collectOnce();
+    expect(sent).toHaveLength(1);
+    expect(stateStore.get().backfillVersion).toBeUndefined();
+
+    // 3. Clean source, but one historical chunk returns stale: true -> does NOT mark backfillVersion = 2.
+    sent.length = 0;
+    sourceMessage = null;
+    returnStaleOnSeq = stateStore.get().lastSeq + 2;
+    await collector.collectOnce();
+    expect(sent.length).toBeGreaterThan(1);
+    expect(stateStore.get().backfillVersion).toBeUndefined();
+
+    // 4. Clean source + non-stale Hub v2 -> sends 48h complete tick + non-destructive 30d chunks oldest-to-newest, then marks v2.
+    sent.length = 0;
+    returnStaleOnSeq = null;
+    await collector.collectOnce();
+    // 65 days total minus 48h (2 days) = 63 historical days -> 3 chunks (30d + 30d + 3d) + 1 normal 48h tick = 4 ingests.
+    expect(sent).toHaveLength(4);
+    expect(sent[0]?.coverage.complete).toBe(true);
+    const historical = sent.slice(1);
+    expect(historical.every((p) => p.coverage.complete === false)).toBe(true);
+    expect(Date.parse(historical[0]!.coverage.sinceUtc)).toBeLessThan(
+      Date.parse(historical[1]!.coverage.sinceUtc),
+    );
+    expect(historical[historical.length - 1]?.coverage.untilUtc).toBe(sent[0]?.coverage.sinceUtc);
+    expect(stateStore.get().backfillVersion).toBe(2);
+
+    // 5. Subsequent tick stays on 48h lookback (1 ingest).
+    sent.length = 0;
+    await collector.collectOnce();
+    expect(sent).toHaveLength(1);
+    expect(sent[0]?.coverage.complete).toBe(true);
+  });
 });

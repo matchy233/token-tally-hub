@@ -3,6 +3,7 @@ import * as NodePath from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { QuotaHistoryStore } from "paseo-token-tally/quota";
 import {
+  HUB_SCHEMA_VERSION,
   hasIncompleteSource,
   parseUtcHourBucketMs,
   type ActivityBucket,
@@ -70,6 +71,10 @@ interface RawUsageRow {
   records: number;
   unpriced_records: number;
   unpriced_tokens: number;
+  priced_cached_input_tokens: number | null;
+  fast_cost_usd: number;
+  ultrafast_cost_usd: number;
+  speed_premium_usd: number;
 }
 
 interface RawActivityRow {
@@ -85,6 +90,9 @@ interface RawActivityRow {
   calls: number;
   errors: number;
   duration_ms: number;
+  duration_count: number | null;
+  est_input_tokens: number;
+  est_output_tokens: number;
 }
 
 interface RawSourceRow {
@@ -232,6 +240,10 @@ export class HubStore {
         records INTEGER NOT NULL,
         unpriced_records INTEGER NOT NULL,
         unpriced_tokens INTEGER NOT NULL DEFAULT 0,
+        priced_cached_input_tokens INTEGER,
+        fast_cost_usd REAL NOT NULL DEFAULT 0,
+        ultrafast_cost_usd REAL NOT NULL DEFAULT 0,
+        speed_premium_usd REAL NOT NULL DEFAULT 0,
         PRIMARY KEY (machine_id, provider, bucket_utc, model, project, agent)
       );
       CREATE INDEX IF NOT EXISTS idx_usage_buckets_range
@@ -252,6 +264,9 @@ export class HubStore {
         calls INTEGER NOT NULL,
         errors INTEGER NOT NULL,
         duration_ms INTEGER NOT NULL DEFAULT 0,
+        duration_count INTEGER,
+        est_input_tokens INTEGER NOT NULL DEFAULT 0,
+        est_output_tokens INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (machine_id, provider, bucket_utc, project, agent, kind, namespace, name)
       );
       CREATE INDEX IF NOT EXISTS idx_activity_buckets_range
@@ -304,7 +319,27 @@ export class HubStore {
       );
     `);
 
+    this.migrateColumns();
     this.quotaStore = new QuotaHistoryStore({ db: this.db, ownsDb: false }, this.retentionDays);
+  }
+
+  private ensureColumn(table: string, column: string, definition: string): void {
+    const columns = this.db
+      .prepare(`PRAGMA table_info(${table})`)
+      .all() as unknown as Array<{ name: string }>;
+    if (columns.some((c) => c.name === column)) return;
+    this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+  }
+
+  private migrateColumns(): void {
+    // Keep priced_cached_input_tokens and duration_count nullable with no default so legacy rows stay NULL.
+    this.ensureColumn("usage_buckets", "priced_cached_input_tokens", "INTEGER");
+    this.ensureColumn("usage_buckets", "fast_cost_usd", "REAL NOT NULL DEFAULT 0");
+    this.ensureColumn("usage_buckets", "ultrafast_cost_usd", "REAL NOT NULL DEFAULT 0");
+    this.ensureColumn("usage_buckets", "speed_premium_usd", "REAL NOT NULL DEFAULT 0");
+    this.ensureColumn("activity_buckets", "duration_count", "INTEGER");
+    this.ensureColumn("activity_buckets", "est_input_tokens", "INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("activity_buckets", "est_output_tokens", "INTEGER NOT NULL DEFAULT 0");
   }
 
   close(): void {
@@ -384,164 +419,33 @@ export class HubStore {
           [...providerSet].filter((provider) => !incompleteProviders.has(provider)),
         );
 
-        for (const provider of providerSet) {
-          if (payload.coverage.complete && writableProviders.has(provider)) {
-            deleteUsage.run(payload.machineId, provider, sinceMs, untilMs);
-            deleteActivity.run(payload.machineId, provider, sinceMs, untilMs);
+        if (payload.coverage.complete) {
+          for (const provider of providerSet) {
+            if (writableProviders.has(provider)) {
+              deleteUsage.run(payload.machineId, provider, sinceMs, untilMs);
+              deleteActivity.run(payload.machineId, provider, sinceMs, untilMs);
+            }
+            // Replace active store/source metadata for reported providers so unmounted stores are cleaned (P1-3).
+            deleteSources.run(payload.machineId, provider);
           }
-          // Replace active store/source metadata for reported providers so unmounted stores are cleaned (P1-3).
-          deleteSources.run(payload.machineId, provider);
         }
 
-        const upsertUsage = this.db.prepare(`
-          INSERT INTO usage_buckets (
-            machine_id, provider, bucket_utc, bucket_ms, model, project, agent,
-            uncached_input_tokens, cached_input_tokens, cache_creation_tokens,
-            output_tokens, reasoning_tokens, cost_usd,
-            cost_input, cost_cache_read, cost_cache_write, cost_output,
-            cache_savings_usd, records, unpriced_records, unpriced_tokens
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-          ON CONFLICT(machine_id, provider, bucket_utc, model, project, agent) DO UPDATE SET
-            bucket_ms = excluded.bucket_ms,
-            uncached_input_tokens = excluded.uncached_input_tokens,
-            cached_input_tokens = excluded.cached_input_tokens,
-            cache_creation_tokens = excluded.cache_creation_tokens,
-            output_tokens = excluded.output_tokens,
-            reasoning_tokens = excluded.reasoning_tokens,
-            cost_usd = excluded.cost_usd,
-            cost_input = excluded.cost_input,
-            cost_cache_read = excluded.cost_cache_read,
-            cost_cache_write = excluded.cost_cache_write,
-            cost_output = excluded.cost_output,
-            cache_savings_usd = excluded.cache_savings_usd,
-            records = excluded.records,
-            unpriced_records = excluded.unpriced_records,
-            unpriced_tokens = excluded.unpriced_tokens
-        `);
+        usageBucketsReplaced = this.writeUsageBuckets(payload, writableProviders, sinceMs, untilMs);
+        activityBucketsReplaced = this.writeActivityBuckets(payload, writableProviders, sinceMs, untilMs);
 
-        for (const b of payload.usageBuckets) {
-          if (!writableProviders.has(b.provider)) continue;
-          const bucketMs = parseUtcHourBucketMs(b.bucket);
-          if (bucketMs < sinceMs || bucketMs >= untilMs) continue;
-          upsertUsage.run(
-            payload.machineId,
-            b.provider,
-            b.bucket,
-            bucketMs,
-            b.model,
-            b.project ?? "",
-            b.agent ?? "",
-            b.totals.uncachedInputTokens,
-            b.totals.cachedInputTokens,
-            b.totals.cacheCreationTokens,
-            b.totals.outputTokens,
-            b.totals.reasoningTokens,
-            b.costUsd,
-            b.categoryCostUsd.input,
-            b.categoryCostUsd.cacheRead,
-            b.categoryCostUsd.cacheWrite,
-            b.categoryCostUsd.output,
-            b.cacheSavingsUsd,
-            b.records,
-            b.unpricedRecords,
-            b.unpricedTokens ?? 0,
-          );
-          usageBucketsReplaced += 1;
+        if (payload.coverage.complete) {
+          this.upsertSources(payload.machineId, payload.sources, nowMs);
         }
-
-        const upsertActivity = this.db.prepare(`
-          INSERT INTO activity_buckets (
-            machine_id, provider, bucket_utc, bucket_ms, project, agent,
-            kind, namespace, name, calls, errors, duration_ms
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-          ON CONFLICT(machine_id, provider, bucket_utc, project, agent, kind, namespace, name) DO UPDATE SET
-            bucket_ms = excluded.bucket_ms,
-            calls = excluded.calls,
-            errors = excluded.errors,
-            duration_ms = excluded.duration_ms
-        `);
-
-        for (const a of payload.activityBuckets) {
-          if (!writableProviders.has(a.provider)) continue;
-          const bucketMs = parseUtcHourBucketMs(a.bucket);
-          if (bucketMs < sinceMs || bucketMs >= untilMs) continue;
-          upsertActivity.run(
-            payload.machineId,
-            a.provider,
-            a.bucket,
-            bucketMs,
-            a.project ?? "",
-            a.agent ?? "",
-            a.kind,
-            a.namespace ?? "",
-            a.name,
-            a.calls,
-            a.errors,
-            a.durationMs ?? 0,
-          );
-          activityBucketsReplaced += 1;
-        }
-
-        const upsertSource = this.db.prepare(`
-          INSERT INTO machine_sources (
-            machine_id, provider, source_id, store_id, account_id,
-            status, sessions, scanned_files, message, updated_at_ms
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-          ON CONFLICT(machine_id, provider, source_id) DO UPDATE SET
-            store_id = excluded.store_id,
-            account_id = excluded.account_id,
-            status = excluded.status,
-            sessions = excluded.sessions,
-            scanned_files = excluded.scanned_files,
-            message = excluded.message,
-            updated_at_ms = excluded.updated_at_ms
-        `);
-
-        for (const s of payload.sources) {
-          upsertSource.run(
-            payload.machineId,
-            s.provider,
-            s.sourceId,
-            s.storeId ?? null,
-            s.accountId ?? null,
-            s.status,
-            s.sessions,
-            s.scannedFiles,
-            s.message ?? null,
-            nowMs,
-          );
-        }
-
         if (payload.projects) {
-          const upsertProject = this.db.prepare(`
-            INSERT INTO machine_projects (
-              machine_id, project_key, name, root, remote, sessions, updated_at_ms
-            ) VALUES (?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(machine_id, project_key) DO UPDATE SET
-              name = excluded.name,
-              root = COALESCE(excluded.root, machine_projects.root),
-              remote = COALESCE(excluded.remote, machine_projects.remote),
-              sessions = excluded.sessions,
-              updated_at_ms = excluded.updated_at_ms
-          `);
-          for (const [key, proj] of Object.entries(payload.projects)) {
-            upsertProject.run(
-              payload.machineId,
-              key,
-              proj.name,
-              proj.root ?? null,
-              proj.remote ?? null,
-              proj.sessions ?? 0,
-              nowMs,
-            );
-          }
+          this.writeProjects(payload.machineId, payload.projects, payload.coverage.complete, nowMs);
         }
-
-        if (payload.sessionHours && payload.coverage.complete) {
-          this.replaceSessionHours(payload, writableProviders, sinceMs, untilMs);
+        if (payload.sessionHours) {
+          this.writeSessionHours(payload, writableProviders, sinceMs, untilMs);
         }
         if (payload.agents) this.upsertAgents(payload.machineId, payload.agents, nowMs);
-        if (payload.limits) this.replaceLimits(payload.machineId, payload.limits, nowMs);
+        if (payload.coverage.complete && payload.limits) {
+          this.replaceLimits(payload.machineId, payload.limits, nowMs);
+        }
 
         this.db.exec("COMMIT");
       }
@@ -573,8 +477,287 @@ export class HubStore {
       activityBucketsReplaced,
       quotaSnapshotsRecorded,
       resetsDetected,
+      hubSchemaVersion: HUB_SCHEMA_VERSION,
       serverTime: new Date(nowMs).toISOString(),
     };
+  }
+
+  private writeUsageBuckets(
+    payload: IngestPayload,
+    writableProviders: ReadonlySet<UsageProvider>,
+    sinceMs: number,
+    untilMs: number,
+  ): number {
+    const upsertUsage = this.db.prepare(`
+      INSERT INTO usage_buckets (
+        machine_id, provider, bucket_utc, bucket_ms, model, project, agent,
+        uncached_input_tokens, cached_input_tokens, cache_creation_tokens,
+        output_tokens, reasoning_tokens, cost_usd,
+        cost_input, cost_cache_read, cost_cache_write, cost_output,
+        cache_savings_usd, records, unpriced_records, unpriced_tokens,
+        priced_cached_input_tokens, fast_cost_usd, ultrafast_cost_usd, speed_premium_usd
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(machine_id, provider, bucket_utc, model, project, agent) DO UPDATE SET
+        bucket_ms = excluded.bucket_ms,
+        uncached_input_tokens = excluded.uncached_input_tokens,
+        cached_input_tokens = excluded.cached_input_tokens,
+        cache_creation_tokens = excluded.cache_creation_tokens,
+        output_tokens = excluded.output_tokens,
+        reasoning_tokens = excluded.reasoning_tokens,
+        cost_usd = excluded.cost_usd,
+        cost_input = excluded.cost_input,
+        cost_cache_read = excluded.cost_cache_read,
+        cost_cache_write = excluded.cost_cache_write,
+        cost_output = excluded.cost_output,
+        cache_savings_usd = excluded.cache_savings_usd,
+        records = excluded.records,
+        unpriced_records = excluded.unpriced_records,
+        unpriced_tokens = excluded.unpriced_tokens,
+        priced_cached_input_tokens = excluded.priced_cached_input_tokens,
+        fast_cost_usd = excluded.fast_cost_usd,
+        ultrafast_cost_usd = excluded.ultrafast_cost_usd,
+        speed_premium_usd = excluded.speed_premium_usd
+    `);
+    const hasUsageHour = this.db.prepare(
+      `SELECT 1 FROM usage_buckets WHERE machine_id = ? AND provider = ? AND bucket_utc = ? LIMIT 1`,
+    );
+    const enrichUsage = this.db.prepare(`
+      UPDATE usage_buckets
+      SET priced_cached_input_tokens = ?,
+          fast_cost_usd = ?,
+          ultrafast_cost_usd = ?,
+          speed_premium_usd = ?
+      WHERE machine_id = ? AND provider = ? AND bucket_utc = ?
+        AND model = ? AND project = ? AND agent = ?
+        AND records = ? AND cached_input_tokens = ?
+    `);
+    const existingHours = new Map<string, boolean>();
+    let written = 0;
+
+    for (const b of payload.usageBuckets) {
+      if (!writableProviders.has(b.provider)) continue;
+      const bucketMs = parseUtcHourBucketMs(b.bucket);
+      if (bucketMs < sinceMs || bucketMs >= untilMs) continue;
+
+      if (!payload.coverage.complete) {
+        const hourKey = `${b.provider}\0${b.bucket}`;
+        let hadRows = existingHours.get(hourKey);
+        if (hadRows === undefined) {
+          hadRows = Boolean(hasUsageHour.get(payload.machineId, b.provider, b.bucket));
+          existingHours.set(hourKey, hadRows);
+        }
+        if (hadRows) {
+          const res = enrichUsage.run(
+            b.pricedCachedInputTokens ?? null,
+            b.fastCostUsd ?? 0,
+            b.ultrafastCostUsd ?? 0,
+            b.speedPremiumUsd ?? 0,
+            payload.machineId,
+            b.provider,
+            b.bucket,
+            b.model,
+            b.project ?? "",
+            b.agent ?? "",
+            b.records,
+            b.totals.cachedInputTokens,
+          );
+          written += Number(res.changes);
+          continue;
+        }
+      }
+
+      upsertUsage.run(
+        payload.machineId,
+        b.provider,
+        b.bucket,
+        bucketMs,
+        b.model,
+        b.project ?? "",
+        b.agent ?? "",
+        b.totals.uncachedInputTokens,
+        b.totals.cachedInputTokens,
+        b.totals.cacheCreationTokens,
+        b.totals.outputTokens,
+        b.totals.reasoningTokens,
+        b.costUsd,
+        b.categoryCostUsd.input,
+        b.categoryCostUsd.cacheRead,
+        b.categoryCostUsd.cacheWrite,
+        b.categoryCostUsd.output,
+        b.cacheSavingsUsd,
+        b.records,
+        b.unpricedRecords,
+        b.unpricedTokens ?? 0,
+        b.pricedCachedInputTokens ?? null,
+        b.fastCostUsd ?? 0,
+        b.ultrafastCostUsd ?? 0,
+        b.speedPremiumUsd ?? 0,
+      );
+      written += 1;
+    }
+    return written;
+  }
+
+  private writeActivityBuckets(
+    payload: IngestPayload,
+    writableProviders: ReadonlySet<UsageProvider>,
+    sinceMs: number,
+    untilMs: number,
+  ): number {
+    const upsertActivity = this.db.prepare(`
+      INSERT INTO activity_buckets (
+        machine_id, provider, bucket_utc, bucket_ms, project, agent,
+        kind, namespace, name, calls, errors, duration_ms,
+        duration_count, est_input_tokens, est_output_tokens
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(machine_id, provider, bucket_utc, project, agent, kind, namespace, name) DO UPDATE SET
+        bucket_ms = excluded.bucket_ms,
+        calls = excluded.calls,
+        errors = excluded.errors,
+        duration_ms = excluded.duration_ms,
+        duration_count = excluded.duration_count,
+        est_input_tokens = excluded.est_input_tokens,
+        est_output_tokens = excluded.est_output_tokens
+    `);
+    const hasActivityHour = this.db.prepare(
+      `SELECT 1 FROM activity_buckets WHERE machine_id = ? AND provider = ? AND bucket_utc = ? LIMIT 1`,
+    );
+    const enrichActivity = this.db.prepare(`
+      UPDATE activity_buckets
+      SET duration_count = ?,
+          est_input_tokens = ?,
+          est_output_tokens = ?
+      WHERE machine_id = ? AND provider = ? AND bucket_utc = ?
+        AND project = ? AND agent = ? AND kind = ? AND namespace = ? AND name = ?
+        AND calls = ? AND errors = ?
+    `);
+    const existingHours = new Map<string, boolean>();
+    let written = 0;
+
+    for (const a of payload.activityBuckets) {
+      if (!writableProviders.has(a.provider)) continue;
+      const bucketMs = parseUtcHourBucketMs(a.bucket);
+      if (bucketMs < sinceMs || bucketMs >= untilMs) continue;
+
+      if (!payload.coverage.complete) {
+        const hourKey = `${a.provider}\0${a.bucket}`;
+        let hadRows = existingHours.get(hourKey);
+        if (hadRows === undefined) {
+          hadRows = Boolean(hasActivityHour.get(payload.machineId, a.provider, a.bucket));
+          existingHours.set(hourKey, hadRows);
+        }
+        if (hadRows) {
+          const res = enrichActivity.run(
+            a.durationCount ?? null,
+            a.estInputTokens ?? 0,
+            a.estOutputTokens ?? 0,
+            payload.machineId,
+            a.provider,
+            a.bucket,
+            a.project ?? "",
+            a.agent ?? "",
+            a.kind,
+            a.namespace ?? "",
+            a.name,
+            a.calls,
+            a.errors,
+          );
+          written += Number(res.changes);
+          continue;
+        }
+      }
+
+      upsertActivity.run(
+        payload.machineId,
+        a.provider,
+        a.bucket,
+        bucketMs,
+        a.project ?? "",
+        a.agent ?? "",
+        a.kind,
+        a.namespace ?? "",
+        a.name,
+        a.calls,
+        a.errors,
+        a.durationMs ?? 0,
+        a.durationCount ?? null,
+        a.estInputTokens ?? 0,
+        a.estOutputTokens ?? 0,
+      );
+      written += 1;
+    }
+    return written;
+  }
+
+  private upsertSources(
+    machineId: string,
+    sources: IngestPayload["sources"],
+    nowMs: number,
+  ): void {
+    const upsertSource = this.db.prepare(`
+      INSERT INTO machine_sources (
+        machine_id, provider, source_id, store_id, account_id,
+        status, sessions, scanned_files, message, updated_at_ms
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(machine_id, provider, source_id) DO UPDATE SET
+        store_id = excluded.store_id,
+        account_id = excluded.account_id,
+        status = excluded.status,
+        sessions = excluded.sessions,
+        scanned_files = excluded.scanned_files,
+        message = excluded.message,
+        updated_at_ms = excluded.updated_at_ms
+    `);
+    for (const s of sources) {
+      upsertSource.run(
+        machineId,
+        s.provider,
+        s.sourceId,
+        s.storeId ?? null,
+        s.accountId ?? null,
+        s.status,
+        s.sessions,
+        s.scannedFiles,
+        s.message ?? null,
+        nowMs,
+      );
+    }
+  }
+
+  private writeProjects(
+    machineId: string,
+    projects: NonNullable<IngestPayload["projects"]>,
+    complete: boolean,
+    nowMs: number,
+  ): void {
+    const stmt = complete
+      ? this.db.prepare(`
+          INSERT INTO machine_projects (
+            machine_id, project_key, name, root, remote, sessions, updated_at_ms
+          ) VALUES (?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(machine_id, project_key) DO UPDATE SET
+            name = excluded.name,
+            root = COALESCE(excluded.root, machine_projects.root),
+            remote = COALESCE(excluded.remote, machine_projects.remote),
+            sessions = excluded.sessions,
+            updated_at_ms = excluded.updated_at_ms
+        `)
+      : this.db.prepare(`
+          INSERT OR IGNORE INTO machine_projects (
+            machine_id, project_key, name, root, remote, sessions, updated_at_ms
+          ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        `);
+    for (const [key, proj] of Object.entries(projects)) {
+      stmt.run(
+        machineId,
+        key,
+        proj.name,
+        proj.root ?? null,
+        proj.remote ?? null,
+        proj.sessions ?? 0,
+        nowMs,
+      );
+    }
   }
 
   /** Coordinates distributed quota polling across machines per `(provider, accountKey)` (P1-4). */
@@ -631,19 +814,20 @@ export class HubStore {
     }
   }
 
-  /** Prunes expired buckets, stale leases, and old quota history (P2-1). */
-  private replaceSessionHours(
+  private writeSessionHours(
     payload: IngestPayload,
     providers: ReadonlySet<UsageProvider>,
     sinceMs: number,
     untilMs: number,
   ): void {
-    const clear = this.db.prepare(
-      `DELETE FROM session_hours WHERE machine_id = ? AND provider = ? AND bucket_ms >= ? AND bucket_ms < ?`,
-    );
-    for (const provider of providers) clear.run(payload.machineId, provider, sinceMs, untilMs);
+    if (payload.coverage.complete) {
+      const clear = this.db.prepare(
+        `DELETE FROM session_hours WHERE machine_id = ? AND provider = ? AND bucket_ms >= ? AND bucket_ms < ?`,
+      );
+      for (const provider of providers) clear.run(payload.machineId, provider, sinceMs, untilMs);
+    }
     const insert = this.db.prepare(`
-      INSERT OR REPLACE INTO session_hours (
+      INSERT ${payload.coverage.complete ? "OR REPLACE" : "OR IGNORE"} INTO session_hours (
         machine_id, provider, bucket_ms, session, attributed, project, agent, inherited
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     `);
@@ -955,7 +1139,8 @@ export class HubStore {
                 uncached_input_tokens, cached_input_tokens, cache_creation_tokens,
                 output_tokens, reasoning_tokens, cost_usd,
                 cost_input, cost_cache_read, cost_cache_write, cost_output,
-                cache_savings_usd, records, unpriced_records, unpriced_tokens
+                cache_savings_usd, records, unpriced_records, unpriced_tokens,
+                priced_cached_input_tokens, fast_cost_usd, ultrafast_cost_usd, speed_premium_usd
          FROM usage_buckets
          WHERE ${clauses.join(" AND ")}`,
       )
@@ -981,7 +1166,8 @@ export class HubStore {
     return this.db
       .prepare(
         `SELECT machine_id, provider, bucket_utc, bucket_ms, project, agent,
-                kind, namespace, name, calls, errors, duration_ms
+                kind, namespace, name, calls, errors, duration_ms,
+                duration_count, est_input_tokens, est_output_tokens
          FROM activity_buckets
          WHERE ${clauses.join(" AND ")}`,
       )
@@ -1002,6 +1188,13 @@ export class HubStore {
       const localBucket = formatBucketInTimeZone(Number(r.bucket_ms), timeZone, resolution);
       const key = `${localBucket}\0${r.provider}\0${r.model}\0${r.project}\0${r.agent}`;
       const existing = usageMap.get(key);
+      const rowPriced =
+        r.priced_cached_input_tokens === null || r.priced_cached_input_tokens === undefined
+          ? undefined
+          : Number(r.priced_cached_input_tokens);
+      const fastCost = Number(r.fast_cost_usd);
+      const ultrafastCost = Number(r.ultrafast_cost_usd);
+      const speedPremium = Number(r.speed_premium_usd);
       if (!existing) {
         usageMap.set(key, {
           bucket: localBucket,
@@ -1027,8 +1220,17 @@ export class HubStore {
           records: Number(r.records),
           unpricedRecords: Number(r.unpriced_records),
           unpricedTokens: Number(r.unpriced_tokens),
+          ...(rowPriced !== undefined ? { pricedCachedInputTokens: rowPriced } : {}),
+          ...(fastCost > 0 ? { fastCostUsd: fastCost } : {}),
+          ...(ultrafastCost > 0 ? { ultrafastCostUsd: ultrafastCost } : {}),
+          ...(speedPremium > 0 ? { speedPremiumUsd: speedPremium } : {}),
         });
       } else {
+        // Sync: paseo-token-tally/client/aggregate.ts:105-119 — read prior cachedInputTokens before accumulating.
+        if (existing.pricedCachedInputTokens !== undefined || rowPriced !== undefined) {
+          const priorPriced = existing.pricedCachedInputTokens ?? existing.totals.cachedInputTokens;
+          existing.pricedCachedInputTokens = priorPriced + (rowPriced ?? Number(r.cached_input_tokens));
+        }
         existing.totals.uncachedInputTokens += Number(r.uncached_input_tokens);
         existing.totals.cachedInputTokens += Number(r.cached_input_tokens);
         existing.totals.cacheCreationTokens += Number(r.cache_creation_tokens);
@@ -1043,6 +1245,9 @@ export class HubStore {
         existing.records += Number(r.records);
         existing.unpricedRecords += Number(r.unpriced_records);
         existing.unpricedTokens = (existing.unpricedTokens ?? 0) + Number(r.unpriced_tokens);
+        if (fastCost > 0) existing.fastCostUsd = (existing.fastCostUsd ?? 0) + fastCost;
+        if (ultrafastCost > 0) existing.ultrafastCostUsd = (existing.ultrafastCostUsd ?? 0) + ultrafastCost;
+        if (speedPremium > 0) existing.speedPremiumUsd = (existing.speedPremiumUsd ?? 0) + speedPremium;
       }
     }
 
@@ -1051,6 +1256,10 @@ export class HubStore {
       const localBucket = formatBucketInTimeZone(Number(a.bucket_ms), timeZone, resolution);
       const key = `${localBucket}\0${a.provider}\0${a.project}\0${a.agent}\0${a.kind}\0${a.namespace}\0${a.name}`;
       const existing = activityMap.get(key);
+      const durationCount =
+        a.duration_count === null || a.duration_count === undefined ? undefined : Number(a.duration_count);
+      const estInput = Number(a.est_input_tokens);
+      const estOutput = Number(a.est_output_tokens);
       if (!existing) {
         activityMap.set(key, {
           bucket: localBucket,
@@ -1063,6 +1272,9 @@ export class HubStore {
           calls: Number(a.calls),
           errors: Number(a.errors),
           ...(Number(a.duration_ms) > 0 ? { durationMs: Number(a.duration_ms) } : {}),
+          ...(durationCount !== undefined ? { durationCount } : {}),
+          ...(estInput > 0 ? { estInputTokens: estInput } : {}),
+          ...(estOutput > 0 ? { estOutputTokens: estOutput } : {}),
         });
       } else {
         existing.calls += Number(a.calls);
@@ -1070,6 +1282,11 @@ export class HubStore {
         if (Number(a.duration_ms) > 0) {
           existing.durationMs = (existing.durationMs ?? 0) + Number(a.duration_ms);
         }
+        if (durationCount !== undefined) {
+          existing.durationCount = (existing.durationCount ?? 0) + durationCount;
+        }
+        if (estInput > 0) existing.estInputTokens = (existing.estInputTokens ?? 0) + estInput;
+        if (estOutput > 0) existing.estOutputTokens = (existing.estOutputTokens ?? 0) + estOutput;
       }
     }
 

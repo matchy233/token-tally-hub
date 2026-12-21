@@ -196,6 +196,8 @@ export const IngestPayloadSchema = z.object({
 });
 export type IngestPayload = z.infer<typeof IngestPayloadSchema>;
 
+export const HUB_SCHEMA_VERSION = 2;
+
 export const IngestResponseSchema = z.object({
   accepted: z.boolean(),
   stale: z.boolean().default(false),
@@ -205,6 +207,7 @@ export const IngestResponseSchema = z.object({
   activityBucketsReplaced: z.number().int().nonnegative(),
   quotaSnapshotsRecorded: z.number().int().nonnegative(),
   resetsDetected: z.number().int().nonnegative(),
+  hubSchemaVersion: z.number().int().positive().optional(),
   serverTime: z.string().datetime({ offset: true }),
 });
 export type IngestResponse = z.infer<typeof IngestResponseSchema>;

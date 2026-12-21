@@ -21,7 +21,9 @@ import { usageReportToQuotaSnapshots } from "paseo-token-tally/contracts";
 import { claudeLimitsToSnapshots } from "paseo-token-tally/quota";
 import { HubClientError, type HubClient } from "@token-tally/hub-client";
 import {
+  HUB_SCHEMA_VERSION,
   ceilToUtcHourMs,
+  hasIncompleteSource,
   type CreditRedemptionInput,
   type IngestPayload,
   type IngestResponse,
@@ -48,6 +50,10 @@ const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
 const AGENT_VERSION = packageJson.version;
 
+export const BACKFILL_SCHEMA_VERSION = HUB_SCHEMA_VERSION;
+export const MAX_BACKFILL_CHUNK_DAYS = 30;
+export const DEFAULT_UPGRADE_BACKFILL_DAYS = 180;
+
 const ALL_PROVIDERS: readonly UsageProvider[] = [
   "claude",
   "codex",
@@ -70,6 +76,8 @@ export interface AgentCollectorConfig {
   readonly lookbackHours?: number;
   /** Initial backfill window in days on first run (default 30). */
   readonly backfillDays?: number;
+  /** Historical enrichment horizon in days on schema upgrades (default 180). */
+  readonly upgradeBackfillDays?: number;
   /** Explicit opt-in for Cursor remote dashboard requests (P1-5; default false). */
   readonly enableCursorRemote?: boolean;
   /** Explicit opt-in for active Claude quota polling via Hub lease (P1-5; default false). */
@@ -142,6 +150,18 @@ async function defaultFetchJson(url: string): Promise<unknown> {
   }
 }
 
+function buildHourChunks(
+  sinceMs: number,
+  untilMs: number,
+  maxChunkMs: number,
+): Array<{ readonly sinceMs: number; readonly untilMs: number }> {
+  const chunks: Array<{ readonly sinceMs: number; readonly untilMs: number }> = [];
+  for (let start = sinceMs; start < untilMs; start += maxChunkMs) {
+    chunks.push({ sinceMs: start, untilMs: Math.min(start + maxChunkMs, untilMs) });
+  }
+  return chunks;
+}
+
 export interface CollectTickResult {
   readonly skippedBackoff?: boolean;
   readonly ingestResponse?: IngestResponse;
@@ -159,6 +179,7 @@ export class AgentCollector {
   private readonly environment: NodeJS.ProcessEnv;
   private readonly lookbackHours: number;
   private readonly backfillDays: number;
+  private readonly upgradeBackfillDays: number;
   private readonly enableCursorRemote: boolean;
   private readonly pollClaudeQuota: boolean;
   private readonly pollCodexQuota: boolean;
@@ -177,6 +198,7 @@ export class AgentCollector {
     this.environment = config.environment ?? process.env;
     this.lookbackHours = Math.max(2, config.lookbackHours ?? 48);
     this.backfillDays = Math.max(1, config.backfillDays ?? 30);
+    this.upgradeBackfillDays = Math.max(1, config.upgradeBackfillDays ?? DEFAULT_UPGRADE_BACKFILL_DAYS);
     this.enableCursorRemote = config.enableCursorRemote ?? false;
     this.pollClaudeQuota = config.pollClaudeQuota ?? false;
     this.pollCodexQuota = config.pollCodexQuota ?? false;
@@ -221,17 +243,132 @@ export class AgentCollector {
     }
 
     const state = this.stateStore.get();
-    const isInitialBackfill = !state.backfilledAt || options?.forceBackfillDays !== undefined;
-    const windowHours =
-      options?.forceBackfillDays !== undefined
-        ? options.forceBackfillDays * 24
-        : isInitialBackfill
-          ? this.backfillDays * 24
-          : this.lookbackHours;
-
-    // P1-1 & P1-2: Strict UTC hour alignment so partial hours/days never overwrite full history.
     const untilMs = ceilToUtcHourMs(nowMs);
-    const sinceMs = untilMs - windowHours * HOUR_MS;
+    const isInitialBackfill = !state.backfilledAt || options?.forceBackfillDays !== undefined;
+
+    if (isInitialBackfill) {
+      const windowDays = options?.forceBackfillDays ?? this.backfillDays;
+      const chunks = buildHourChunks(
+        untilMs - windowDays * DAY_MS,
+        untilMs,
+        MAX_BACKFILL_CHUNK_DAYS * DAY_MS,
+      );
+      let allClean = true;
+      let lastResponse: IngestResponse | undefined;
+      let usageBucketCount = 0;
+      let activityBucketCount = 0;
+      let quotaSnapshotCount = 0;
+
+      for (let i = 0; i < chunks.length; i += 1) {
+        const chunk = chunks[i]!;
+        const isLast = i === chunks.length - 1;
+        const result = await this.collectAndSendSlice({
+          machineId: state.machineId,
+          sinceMs: chunk.sinceMs,
+          untilMs: chunk.untilMs,
+          nowMs,
+          complete: true,
+          includeRealtimeExtras: isLast,
+          passiveCodexDays: Math.min(windowDays, 30),
+        });
+        lastResponse = result.response;
+        usageBucketCount += result.usageBucketCount;
+        activityBucketCount += result.activityBucketCount;
+        quotaSnapshotCount += result.quotaSnapshotCount;
+        if (!result.response.accepted || result.response.stale || result.hasIncomplete) {
+          allClean = false;
+        }
+      }
+
+      if (allClean && lastResponse) {
+        this.stateStore.markBackfilled(
+          new Date(nowMs).toISOString(),
+          lastResponse.hubSchemaVersion ?? 1,
+        );
+      }
+
+      return {
+        ingestResponse: lastResponse,
+        usageBucketCount,
+        activityBucketCount,
+        quotaSnapshotCount,
+      };
+    }
+
+    const lookbackSinceMs = untilMs - this.lookbackHours * HOUR_MS;
+    const normal = await this.collectAndSendSlice({
+      machineId: state.machineId,
+      sinceMs: lookbackSinceMs,
+      untilMs,
+      nowMs,
+      complete: true,
+      includeRealtimeExtras: true,
+      passiveCodexDays: 2,
+    });
+
+    const needsUpgrade = (state.backfillVersion ?? 1) < BACKFILL_SCHEMA_VERSION;
+    const hubSupportsUpgrade =
+      normal.response.accepted &&
+      !normal.response.stale &&
+      (normal.response.hubSchemaVersion ?? 1) >= BACKFILL_SCHEMA_VERSION;
+
+    if (needsUpgrade && hubSupportsUpgrade && !normal.hasIncomplete) {
+      const targetDays = Math.max(this.backfillDays, this.upgradeBackfillDays);
+      const histSinceMs = untilMs - targetDays * DAY_MS;
+      const chunks = buildHourChunks(histSinceMs, lookbackSinceMs, MAX_BACKFILL_CHUNK_DAYS * DAY_MS);
+      let upgradeClean = true;
+
+      for (const chunk of chunks) {
+        const res = await this.collectAndSendSlice({
+          machineId: state.machineId,
+          sinceMs: chunk.sinceMs,
+          untilMs: chunk.untilMs,
+          nowMs,
+          complete: false,
+          includeRealtimeExtras: false,
+          passiveCodexDays: 0,
+        });
+        if (
+          !res.response.accepted ||
+          res.response.stale ||
+          (res.response.hubSchemaVersion ?? 1) < BACKFILL_SCHEMA_VERSION ||
+          res.hasIncomplete
+        ) {
+          upgradeClean = false;
+          break;
+        }
+      }
+
+      if (upgradeClean) {
+        this.stateStore.markBackfilled(new Date(nowMs).toISOString(), BACKFILL_SCHEMA_VERSION);
+      }
+    }
+
+    return {
+      ingestResponse: normal.response,
+      usageBucketCount: normal.usageBucketCount,
+      activityBucketCount: normal.activityBucketCount,
+      quotaSnapshotCount: normal.quotaSnapshotCount,
+    };
+  }
+
+  private async collectAndSendSlice(params: {
+    readonly machineId: string;
+    readonly sinceMs: number;
+    readonly untilMs: number;
+    readonly nowMs: number;
+    readonly complete: boolean;
+    readonly includeRealtimeExtras: boolean;
+    readonly passiveCodexDays: number;
+  }): Promise<{
+    readonly response: IngestResponse;
+    readonly hasIncomplete: boolean;
+    readonly usageBucketCount: number;
+    readonly activityBucketCount: number;
+    readonly quotaSnapshotCount: number;
+  }> {
+    const { machineId, sinceMs, untilMs, nowMs, complete, includeRealtimeExtras, passiveCodexDays } =
+      params;
     const sinceUtc = new Date(sinceMs).toISOString();
     const untilUtc = new Date(untilMs).toISOString();
 
@@ -246,29 +383,32 @@ export class AgentCollector {
     const reportedProviders: UsageProvider[] = this.enableCursorRemote
       ? [...ALL_PROVIDERS]
       : ALL_PROVIDERS.filter((p) => p !== "cursor");
-
     const allowedProviderSet = new Set<UsageProvider>(reportedProviders);
 
     const usageBuckets: UtcUsageBucket[] = summary.buckets.filter(
-      (b): b is UtcUsageBucket =>
-        allowedProviderSet.has(b.provider) && /^\d{4}-\d{2}-\d{2}T\d{2}$/.test(b.bucket),
+      (b): b is UtcUsageBucket => allowedProviderSet.has(b.provider) && UTC_HOUR.test(b.bucket),
     );
     const activityBuckets: UtcActivityBucket[] = (summary.activityBuckets ?? []).filter(
-      (a): a is UtcActivityBucket =>
-        allowedProviderSet.has(a.provider) && /^\d{4}-\d{2}-\d{2}T\d{2}$/.test(a.bucket),
+      (a): a is UtcActivityBucket => allowedProviderSet.has(a.provider) && UTC_HOUR.test(a.bucket),
     );
-
     const sessionHours: SessionHours[] = (summary.sessionPresence ?? []).flatMap((s) => {
       const hours = s.buckets.filter((bucket) => UTC_HOUR.test(bucket));
       if (!allowedProviderSet.has(s.provider) || hours.length === 0) return [];
-      return [{ provider: s.provider, session: sessionKey(s.provider, s.sessionId), hours, attribution: s.attribution }];
+      return [
+        {
+          provider: s.provider,
+          session: sessionKey(s.provider, s.sessionId),
+          hours,
+          attribution: s.attribution,
+        },
+      ];
     });
     const agents: Record<string, UploadedAgent> = {};
-    for (const [id, { sessions: _sessions, childSessions: _children, ...agent }] of Object.entries(summary.agents ?? {})) {
+    for (const [id, { sessions: _sessions, childSessions: _children, ...agent }] of Object.entries(
+      summary.agents ?? {},
+    )) {
       agents[id] = agent;
     }
-    const usageReports = await this.readUsageReports().catch(() => null);
-    const limits: LimitsReading[] | null = usageReports ? limitsFromUsageReports(usageReports) : null;
 
     const cursorAccountId = this.enableCursorRemote
       ? await resolveCursorAccountId(this.environment, this.home)
@@ -278,7 +418,7 @@ export class AgentCollector {
       .filter((s) => allowedProviderSet.has(s.provider))
       .map((s) => ({
         provider: s.provider,
-        sourceId: s.storeId ? `${s.provider}:${s.storeId}` : `${s.provider}:${state.machineId}`,
+        sourceId: s.storeId ? `${s.provider}:${s.storeId}` : `${s.provider}:${machineId}`,
         ...(s.storeId ? { storeId: s.storeId } : {}),
         ...(s.provider === "cursor" && cursorAccountId ? { accountId: cursorAccountId } : {}),
         status: s.status,
@@ -286,48 +426,20 @@ export class AgentCollector {
         scannedFiles: s.scannedFiles,
         message: s.message,
       }));
+    const hasIncomplete = sources.some(hasIncompleteSource);
 
-    // Collect quota snapshots (passive Codex rollout + optional lease-coordinated live polling).
-    // Sync: the plugin records every pushed usage report this way (shared/contracts/quotaSnapshots.ts).
-    const quotaSnapshots: QuotaSnapshotInput[] = (usageReports ?? []).flatMap((report) =>
-      usageReportToQuotaSnapshots(report),
-    );
+    let limits: LimitsReading[] | null = null;
+    const quotaSnapshots: QuotaSnapshotInput[] = [];
     const creditRedemptions: CreditRedemptionInput[] = [];
 
-    const codexDirs = codexDirectories(this.environment, this.home);
-    const codexIdentity = await resolveCodexIdentity({
-      codexDirs,
-      machineId: state.machineId,
-    });
-
-    // Passive Codex rollout scanning (local read-only, zero network calls).
-    try {
-      const passiveSinceMs = nowMs - (isInitialBackfill ? Math.min(this.backfillDays, 30) : 2) * DAY_MS;
-      const passiveSnapshots = await scanCodexRolloutRateLimits({
-        environment: this.environment,
-        home: this.home,
-        sinceMs: passiveSinceMs,
-        accountKey: codexIdentity.accountKey,
-      });
-      for (const snap of passiveSnapshots) {
-        quotaSnapshots.push({
-          ...snap,
-          accountKey: codexIdentity.accountKey,
-          accountLabel: codexIdentity.accountLabel,
-        });
+    if (includeRealtimeExtras) {
+      const usageReports = await this.readUsageReports().catch(() => null);
+      limits = usageReports ? limitsFromUsageReports(usageReports) : null;
+      // Sync: the plugin records every pushed usage report this way (shared/contracts/quotaSnapshots.ts).
+      for (const report of usageReports ?? []) {
+        quotaSnapshots.push(...usageReportToQuotaSnapshots(report));
       }
-    } catch (error) {
-      this.logger.warn("[agent] Passive Codex rollout scan failed:", error);
-    }
-
-    // Optional active Codex CLI polling (P1-4: identity resolved first, lease checked before spawn).
-    if (this.pollCodexQuota && this.backoff.canRun(`quota:codex:${codexIdentity.accountKey}`, nowMs)) {
-      await this.tryPollCodexQuota(state.machineId, codexIdentity.accountKey, nowMs, quotaSnapshots);
-    }
-
-    // Optional active Claude quota polling (P1-5: lease key never leaks raw directory paths).
-    if (this.pollClaudeQuota) {
-      await this.tryPollClaudeQuotas(state.machineId, nowMs, quotaSnapshots);
+      await this.collectQuotaSnapshots(machineId, nowMs, passiveCodexDays, quotaSnapshots);
     }
 
     const seq = this.stateStore.nextSeq();
@@ -335,7 +447,7 @@ export class AgentCollector {
 
     const payload: IngestPayload = {
       schemaVersion: 1,
-      machineId: state.machineId,
+      machineId,
       machineName: this.machineName,
       platform: process.platform,
       agentVersion: AGENT_VERSION,
@@ -345,7 +457,7 @@ export class AgentCollector {
       coverage: {
         sinceUtc,
         untilUtc,
-        complete: true,
+        complete,
       },
       providers: reportedProviders,
       usageBuckets,
@@ -362,11 +474,9 @@ export class AgentCollector {
     try {
       const response = await this.hubClient.ingest(payload);
       this.backoff.recordSuccess("hub:ingest");
-      if (isInitialBackfill) {
-        this.stateStore.markBackfilled(new Date(nowMs).toISOString());
-      }
       return {
-        ingestResponse: response,
+        response,
+        hasIncomplete,
         usageBucketCount: usageBuckets.length,
         activityBucketCount: activityBuckets.length,
         quotaSnapshotCount: quotaSnapshots.length,
@@ -396,6 +506,46 @@ export class AgentCollector {
         );
       }
       throw error;
+    }
+  }
+
+  private async collectQuotaSnapshots(
+    machineId: string,
+    nowMs: number,
+    passiveCodexDays: number,
+    quotaSnapshots: QuotaSnapshotInput[],
+  ): Promise<void> {
+    const codexDirs = codexDirectories(this.environment, this.home);
+    const codexIdentity = await resolveCodexIdentity({ codexDirs, machineId });
+
+    // Passive Codex rollout scanning (local read-only, zero network calls).
+    try {
+      const passiveSinceMs = nowMs - passiveCodexDays * DAY_MS;
+      const passiveSnapshots = await scanCodexRolloutRateLimits({
+        environment: this.environment,
+        home: this.home,
+        sinceMs: passiveSinceMs,
+        accountKey: codexIdentity.accountKey,
+      });
+      for (const snap of passiveSnapshots) {
+        quotaSnapshots.push({
+          ...snap,
+          accountKey: codexIdentity.accountKey,
+          accountLabel: codexIdentity.accountLabel,
+        });
+      }
+    } catch (error) {
+      this.logger.warn("[agent] Passive Codex rollout scan failed:", error);
+    }
+
+    // Optional active Codex CLI polling (P1-4: identity resolved first, lease checked before spawn).
+    if (this.pollCodexQuota && this.backoff.canRun(`quota:codex:${codexIdentity.accountKey}`, nowMs)) {
+      await this.tryPollCodexQuota(machineId, codexIdentity.accountKey, nowMs, quotaSnapshots);
+    }
+
+    // Optional active Claude quota polling (P1-5: lease key never leaks raw directory paths).
+    if (this.pollClaudeQuota) {
+      await this.tryPollClaudeQuotas(machineId, nowMs, quotaSnapshots);
     }
   }
 

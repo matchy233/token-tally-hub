@@ -7,6 +7,7 @@ export interface AgentState {
   readonly machineId: string;
   readonly lastSeq: number;
   readonly backfilledAt?: string;
+  readonly backfillVersion?: number;
 }
 
 export function defaultAgentDataDir(home: string = NodeOS.homedir()): string {
@@ -46,10 +47,17 @@ export class AgentStateStore {
         typeof raw.lastSeq === "number" && Number.isInteger(raw.lastSeq) && raw.lastSeq >= 0
           ? raw.lastSeq
           : 0;
+      const backfillVersion =
+        typeof raw.backfillVersion === "number" &&
+        Number.isInteger(raw.backfillVersion) &&
+        raw.backfillVersion > 0
+          ? raw.backfillVersion
+          : undefined;
       const state: AgentState = {
         machineId: sanitizeMachineId(machineId),
         lastSeq,
         ...(typeof raw.backfilledAt === "string" ? { backfilledAt: raw.backfilledAt } : {}),
+        ...(backfillVersion !== undefined ? { backfillVersion } : {}),
       };
       this.persist(state);
       return state;
@@ -89,10 +97,11 @@ export class AgentStateStore {
     return next.lastSeq;
   }
 
-  markBackfilled(isoTimestamp: string): void {
+  markBackfilled(isoTimestamp: string, version?: number): void {
     const next: AgentState = {
       ...this.state,
       backfilledAt: isoTimestamp,
+      ...(version !== undefined ? { backfillVersion: version } : {}),
     };
     this.state = next;
     this.persist(next);
