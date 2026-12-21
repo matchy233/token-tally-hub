@@ -1229,4 +1229,155 @@ describe("Hub HTTP server split-token auth & end-to-end client", () => {
       store.close();
     }
   });
+
+  it("aggregates colliding dirty and clean project keys within one ingest payload instead of overwriting", () => {
+    const store = new HubStore({ dbPath: ":memory:", retentionDays: 180 });
+    try {
+      const nowMs = Date.parse("2026-12-20T12:00:00.000Z");
+      const dirtyKey = "git:git/examplepass%40github.com%3aacme/demo";
+      const cleanKey = "git:github.com/acme/demo";
+      store.ingest(
+        makeIngest({
+          usageBuckets: [
+            {
+              bucket: "2026-12-19T17",
+              provider: "claude",
+              model: "claude-opus-4-6",
+              project: dirtyKey,
+              agent: "agt-1",
+              totals: {
+                uncachedInputTokens: 100,
+                cachedInputTokens: 40,
+                cacheCreationTokens: 10,
+                outputTokens: 50,
+                reasoningTokens: 5,
+              },
+              costUsd: 0.25,
+              categoryCostUsd: { input: 0.1, cacheRead: 0.02, cacheWrite: 0.03, output: 0.1 },
+              cacheSavingsUsd: 0.04,
+              records: 2,
+              unpricedRecords: 0,
+              pricedCachedInputTokens: 30,
+              fastCostUsd: 0.05,
+              speedPremiumUsd: 0.02,
+            },
+            {
+              bucket: "2026-12-19T17",
+              provider: "claude",
+              model: "claude-opus-4-6",
+              project: cleanKey,
+              agent: "agt-1",
+              totals: {
+                uncachedInputTokens: 200,
+                cachedInputTokens: 60,
+                cacheCreationTokens: 20,
+                outputTokens: 70,
+                reasoningTokens: 15,
+              },
+              costUsd: 0.5,
+              categoryCostUsd: { input: 0.2, cacheRead: 0.04, cacheWrite: 0.06, output: 0.2 },
+              cacheSavingsUsd: 0.08,
+              records: 3,
+              unpricedRecords: 1,
+              unpricedTokens: 12,
+              pricedCachedInputTokens: 50,
+              ultrafastCostUsd: 0.07,
+              speedPremiumUsd: -0.01,
+            },
+          ],
+          activityBuckets: [
+            {
+              bucket: "2026-12-19T17",
+              provider: "claude",
+              kind: "tool",
+              name: "read_file",
+              project: dirtyKey,
+              agent: "agt-1",
+              calls: 2,
+              errors: 1,
+              durationMs: 300,
+              durationCount: 2,
+              estInputTokens: 100,
+              estOutputTokens: 200,
+            },
+            {
+              bucket: "2026-12-19T17",
+              provider: "claude",
+              kind: "tool",
+              name: "read_file",
+              project: cleanKey,
+              agent: "agt-1",
+              calls: 4,
+              errors: 0,
+              durationMs: 500,
+              durationCount: 3,
+              estInputTokens: 250,
+              estOutputTokens: 400,
+            },
+          ],
+          projects: {
+            [dirtyKey]: {
+              name: "demo",
+              root: null,
+              remote: "https://alice:secret@github.com/acme/demo.git",
+              sessions: 2,
+            },
+            [cleanKey]: {
+              name: "demo",
+              root: "/repo/demo",
+              remote: null,
+              sessions: 3,
+            },
+          },
+        }),
+        nowMs,
+      );
+      const usage = store.queryMachineUsage(
+        {
+          machineId: "pc-1",
+          since: "2026-12-19T00:00:00.000Z",
+          until: "2026-12-21T00:00:00.000Z",
+          resolution: "hour",
+          timeZone: "UTC",
+        },
+        nowMs,
+      );
+      expect(usage?.buckets).toHaveLength(1);
+      expect(usage?.buckets[0]?.project).toBe(cleanKey);
+      expect(usage?.buckets[0]?.totals).toEqual({
+        uncachedInputTokens: 300,
+        cachedInputTokens: 100,
+        cacheCreationTokens: 30,
+        outputTokens: 120,
+        reasoningTokens: 20,
+      });
+      expect(usage?.buckets[0]?.costUsd).toBeCloseTo(0.75, 6);
+      expect(usage?.buckets[0]?.records).toBe(5);
+      expect(usage?.buckets[0]?.unpricedRecords).toBe(1);
+      expect(usage?.buckets[0]?.unpricedTokens).toBe(12);
+      expect(usage?.buckets[0]?.pricedCachedInputTokens).toBe(80);
+      expect(usage?.buckets[0]?.fastCostUsd).toBeCloseTo(0.05, 6);
+      expect(usage?.buckets[0]?.ultrafastCostUsd).toBeCloseTo(0.07, 6);
+      expect(usage?.buckets[0]?.speedPremiumUsd).toBeCloseTo(0.01, 6);
+
+      expect(usage?.activityBuckets).toHaveLength(1);
+      expect(usage?.activityBuckets?.[0]?.project).toBe(cleanKey);
+      expect(usage?.activityBuckets?.[0]?.calls).toBe(6);
+      expect(usage?.activityBuckets?.[0]?.errors).toBe(1);
+      expect(usage?.activityBuckets?.[0]?.durationMs).toBe(800);
+      expect(usage?.activityBuckets?.[0]?.durationCount).toBe(5);
+      expect(usage?.activityBuckets?.[0]?.estInputTokens).toBe(350);
+      expect(usage?.activityBuckets?.[0]?.estOutputTokens).toBe(600);
+
+      expect(usage?.projects?.[dirtyKey]).toBeUndefined();
+      expect(usage?.projects?.[cleanKey]).toEqual({
+        name: "demo",
+        root: "/repo/demo",
+        remote: "https://github.com/acme/demo.git",
+        sessions: 5,
+      });
+    } finally {
+      store.close();
+    }
+  });
 });

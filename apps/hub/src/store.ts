@@ -42,6 +42,177 @@ import {
   startOfLocalDayMs,
 } from "./timezone.js";
 
+interface CoalescedUsageRow {
+  bucket: string;
+  bucketMs: number;
+  provider: UsageProvider;
+  model: string;
+  project: string;
+  agent: string;
+  totals: {
+    uncachedInputTokens: number;
+    cachedInputTokens: number;
+    cacheCreationTokens: number;
+    outputTokens: number;
+    reasoningTokens: number;
+  };
+  costUsd: number;
+  categoryCostUsd: {
+    input: number;
+    cacheRead: number;
+    cacheWrite: number;
+    output: number;
+  };
+  cacheSavingsUsd: number;
+  records: number;
+  unpricedRecords: number;
+  unpricedTokens: number;
+  pricedCachedInputTokens: number | null;
+  fastCostUsd: number;
+  ultrafastCostUsd: number;
+  speedPremiumUsd: number;
+}
+
+interface CoalescedActivityRow {
+  bucket: string;
+  bucketMs: number;
+  provider: UsageProvider;
+  project: string;
+  agent: string;
+  kind: ActivityKind;
+  namespace: string;
+  name: string;
+  calls: number;
+  errors: number;
+  durationMs: number;
+  durationCount: number | null;
+  estInputTokens: number;
+  estOutputTokens: number;
+}
+
+function coalesceIngestUsageBuckets(
+  buckets: IngestPayload["usageBuckets"],
+  writableProviders: ReadonlySet<UsageProvider>,
+  sinceMs: number,
+  untilMs: number,
+): CoalescedUsageRow[] {
+  const merged = new Map<string, CoalescedUsageRow>();
+  for (const b of buckets) {
+    if (!writableProviders.has(b.provider)) continue;
+    const bucketMs = parseUtcHourBucketMs(b.bucket);
+    if (bucketMs < sinceMs || bucketMs >= untilMs) continue;
+    const project = b.project ? sanitizeProjectKey(b.project) : "";
+    const agent = b.agent ?? "";
+    const key = `${b.provider}\0${b.bucket}\0${b.model}\0${project}\0${agent}`;
+    const existing = merged.get(key);
+    if (!existing) {
+      merged.set(key, {
+        bucket: b.bucket,
+        bucketMs,
+        provider: b.provider,
+        model: b.model,
+        project,
+        agent,
+        totals: { ...b.totals },
+        costUsd: b.costUsd,
+        categoryCostUsd: { ...b.categoryCostUsd },
+        cacheSavingsUsd: b.cacheSavingsUsd,
+        records: b.records,
+        unpricedRecords: b.unpricedRecords,
+        unpricedTokens: b.unpricedTokens ?? 0,
+        pricedCachedInputTokens: b.pricedCachedInputTokens ?? null,
+        fastCostUsd: b.fastCostUsd ?? 0,
+        ultrafastCostUsd: b.ultrafastCostUsd ?? 0,
+        speedPremiumUsd: b.speedPremiumUsd ?? 0,
+      });
+      continue;
+    }
+    if (existing.pricedCachedInputTokens !== null || b.pricedCachedInputTokens !== undefined) {
+      const priorPriced = existing.pricedCachedInputTokens ?? existing.totals.cachedInputTokens;
+      existing.pricedCachedInputTokens =
+        priorPriced + (b.pricedCachedInputTokens ?? b.totals.cachedInputTokens);
+    }
+    existing.totals.uncachedInputTokens += b.totals.uncachedInputTokens;
+    existing.totals.cachedInputTokens += b.totals.cachedInputTokens;
+    existing.totals.cacheCreationTokens += b.totals.cacheCreationTokens;
+    existing.totals.outputTokens += b.totals.outputTokens;
+    existing.totals.reasoningTokens += b.totals.reasoningTokens;
+    existing.costUsd += b.costUsd;
+    existing.categoryCostUsd.input += b.categoryCostUsd.input;
+    existing.categoryCostUsd.cacheRead += b.categoryCostUsd.cacheRead;
+    existing.categoryCostUsd.cacheWrite += b.categoryCostUsd.cacheWrite;
+    existing.categoryCostUsd.output += b.categoryCostUsd.output;
+    existing.cacheSavingsUsd += b.cacheSavingsUsd;
+    existing.records += b.records;
+    existing.unpricedRecords += b.unpricedRecords;
+    existing.unpricedTokens += b.unpricedTokens ?? 0;
+    existing.fastCostUsd += b.fastCostUsd ?? 0;
+    existing.ultrafastCostUsd += b.ultrafastCostUsd ?? 0;
+    existing.speedPremiumUsd += b.speedPremiumUsd ?? 0;
+  }
+  return [...merged.values()];
+}
+
+function coalesceIngestActivityBuckets(
+  buckets: IngestPayload["activityBuckets"],
+  writableProviders: ReadonlySet<UsageProvider>,
+  sinceMs: number,
+  untilMs: number,
+): CoalescedActivityRow[] {
+  interface Entry {
+    row: CoalescedActivityRow;
+    durationCountSum: number;
+    hasExplicitDurationCount: boolean;
+  }
+  const merged = new Map<string, Entry>();
+  for (const a of buckets) {
+    if (!writableProviders.has(a.provider)) continue;
+    const bucketMs = parseUtcHourBucketMs(a.bucket);
+    if (bucketMs < sinceMs || bucketMs >= untilMs) continue;
+    const project = a.project ? sanitizeProjectKey(a.project) : "";
+    const agent = a.agent ?? "";
+    const namespace = a.namespace ?? "";
+    const key = `${a.provider}\0${a.bucket}\0${project}\0${agent}\0${a.kind}\0${namespace}\0${a.name}`;
+    const durationMs = a.durationMs ?? 0;
+    const rowDurationCount = a.durationCount ?? (durationMs > 0 ? a.calls : 0);
+    const existing = merged.get(key);
+    if (!existing) {
+      merged.set(key, {
+        row: {
+          bucket: a.bucket,
+          bucketMs,
+          provider: a.provider,
+          project,
+          agent,
+          kind: a.kind,
+          namespace,
+          name: a.name,
+          calls: a.calls,
+          errors: a.errors,
+          durationMs,
+          durationCount: null,
+          estInputTokens: a.estInputTokens ?? 0,
+          estOutputTokens: a.estOutputTokens ?? 0,
+        },
+        durationCountSum: rowDurationCount,
+        hasExplicitDurationCount: a.durationCount !== undefined,
+      });
+      continue;
+    }
+    existing.row.calls += a.calls;
+    existing.row.errors += a.errors;
+    existing.row.durationMs += durationMs;
+    existing.row.estInputTokens += a.estInputTokens ?? 0;
+    existing.row.estOutputTokens += a.estOutputTokens ?? 0;
+    existing.durationCountSum += rowDurationCount;
+    if (a.durationCount !== undefined) existing.hasExplicitDurationCount = true;
+  }
+  return [...merged.values()].map(({ row, durationCountSum, hasExplicitDurationCount }) => ({
+    ...row,
+    durationCount: hasExplicitDurationCount ? durationCountSum : null,
+  }));
+}
+
 const DAY_MS = 24 * 60 * 60 * 1000;
 const HOUR_MS = 60 * 60 * 1000;
 
@@ -536,11 +707,7 @@ export class HubStore {
     const existingHours = new Map<string, boolean>();
     let written = 0;
 
-    for (const b of payload.usageBuckets) {
-      if (!writableProviders.has(b.provider)) continue;
-      const bucketMs = parseUtcHourBucketMs(b.bucket);
-      if (bucketMs < sinceMs || bucketMs >= untilMs) continue;
-
+    for (const b of coalesceIngestUsageBuckets(payload.usageBuckets, writableProviders, sinceMs, untilMs)) {
       if (!payload.coverage.complete) {
         const hourKey = `${b.provider}\0${b.bucket}`;
         let hadRows = existingHours.get(hourKey);
@@ -550,16 +717,16 @@ export class HubStore {
         }
         if (hadRows) {
           const res = enrichUsage.run(
-            b.pricedCachedInputTokens ?? null,
-            b.fastCostUsd ?? 0,
-            b.ultrafastCostUsd ?? 0,
-            b.speedPremiumUsd ?? 0,
+            b.pricedCachedInputTokens,
+            b.fastCostUsd,
+            b.ultrafastCostUsd,
+            b.speedPremiumUsd,
             payload.machineId,
             b.provider,
             b.bucket,
             b.model,
-            b.project ? sanitizeProjectKey(b.project) : "",
-            b.agent ?? "",
+            b.project,
+            b.agent,
             b.records,
             b.totals.cachedInputTokens,
           );
@@ -572,10 +739,10 @@ export class HubStore {
         payload.machineId,
         b.provider,
         b.bucket,
-        bucketMs,
+        b.bucketMs,
         b.model,
-        b.project ? sanitizeProjectKey(b.project) : "",
-        b.agent ?? "",
+        b.project,
+        b.agent,
         b.totals.uncachedInputTokens,
         b.totals.cachedInputTokens,
         b.totals.cacheCreationTokens,
@@ -589,11 +756,11 @@ export class HubStore {
         b.cacheSavingsUsd,
         b.records,
         b.unpricedRecords,
-        b.unpricedTokens ?? 0,
-        b.pricedCachedInputTokens ?? null,
-        b.fastCostUsd ?? 0,
-        b.ultrafastCostUsd ?? 0,
-        b.speedPremiumUsd ?? 0,
+        b.unpricedTokens,
+        b.pricedCachedInputTokens,
+        b.fastCostUsd,
+        b.ultrafastCostUsd,
+        b.speedPremiumUsd,
       );
       written += 1;
     }
@@ -636,11 +803,7 @@ export class HubStore {
     const existingHours = new Map<string, boolean>();
     let written = 0;
 
-    for (const a of payload.activityBuckets) {
-      if (!writableProviders.has(a.provider)) continue;
-      const bucketMs = parseUtcHourBucketMs(a.bucket);
-      if (bucketMs < sinceMs || bucketMs >= untilMs) continue;
-
+    for (const a of coalesceIngestActivityBuckets(payload.activityBuckets, writableProviders, sinceMs, untilMs)) {
       if (!payload.coverage.complete) {
         const hourKey = `${a.provider}\0${a.bucket}`;
         let hadRows = existingHours.get(hourKey);
@@ -650,16 +813,16 @@ export class HubStore {
         }
         if (hadRows) {
           const res = enrichActivity.run(
-            a.durationCount ?? null,
-            a.estInputTokens ?? 0,
-            a.estOutputTokens ?? 0,
+            a.durationCount,
+            a.estInputTokens,
+            a.estOutputTokens,
             payload.machineId,
             a.provider,
             a.bucket,
-            a.project ? sanitizeProjectKey(a.project) : "",
-            a.agent ?? "",
+            a.project,
+            a.agent,
             a.kind,
-            a.namespace ?? "",
+            a.namespace,
             a.name,
             a.calls,
             a.errors,
@@ -673,18 +836,18 @@ export class HubStore {
         payload.machineId,
         a.provider,
         a.bucket,
-        bucketMs,
-        a.project ? sanitizeProjectKey(a.project) : "",
-        a.agent ?? "",
+        a.bucketMs,
+        a.project,
+        a.agent,
         a.kind,
-        a.namespace ?? "",
+        a.namespace,
         a.name,
         a.calls,
         a.errors,
-        a.durationMs ?? 0,
-        a.durationCount ?? null,
-        a.estInputTokens ?? 0,
-        a.estOutputTokens ?? 0,
+        a.durationMs,
+        a.durationCount,
+        a.estInputTokens,
+        a.estOutputTokens,
       );
       written += 1;
     }
@@ -749,14 +912,36 @@ export class HubStore {
             machine_id, project_key, name, root, remote, sessions, updated_at_ms
           ) VALUES (?, ?, ?, ?, ?, ?, ?)
         `);
+    const mergedProjects = new Map<
+      string,
+      { name: string; root: string | null; remote: string | null; sessions: number }
+    >();
     for (const [key, proj] of Object.entries(projects)) {
+      const cleanKey = sanitizeProjectKey(key);
+      const cleanRemote = sanitizeRemoteUrl(proj.remote ?? null);
+      const prev = mergedProjects.get(cleanKey);
+      if (!prev) {
+        mergedProjects.set(cleanKey, {
+          name: proj.name,
+          root: proj.root ?? null,
+          remote: cleanRemote,
+          sessions: proj.sessions ?? 0,
+        });
+      } else {
+        prev.name = prev.name || proj.name;
+        prev.root = prev.root ?? proj.root ?? null;
+        prev.remote = prev.remote ?? cleanRemote;
+        prev.sessions += proj.sessions ?? 0;
+      }
+    }
+    for (const [cleanKey, proj] of mergedProjects) {
       stmt.run(
         machineId,
-        sanitizeProjectKey(key),
+        cleanKey,
         proj.name,
-        proj.root ?? null,
-        sanitizeRemoteUrl(proj.remote ?? null),
-        proj.sessions ?? 0,
+        proj.root,
+        proj.remote,
+        proj.sessions,
         nowMs,
       );
     }
@@ -1401,11 +1586,27 @@ export class HubStore {
     const rows = this.db
       .prepare(`SELECT machine_id, project_key, name, root, remote, sessions FROM machine_projects ${where}`)
       .all(...(machineId ? [machineId] : [])) as unknown as RawProjectRow[];
-    return rows.map((row) => ({
-      ...row,
-      project_key: sanitizeProjectKey(row.project_key),
-      remote: sanitizeRemoteUrl(row.remote),
-    }));
+    const merged = new Map<string, RawProjectRow>();
+    for (const row of rows) {
+      const projectKey = sanitizeProjectKey(row.project_key);
+      const remote = sanitizeRemoteUrl(row.remote);
+      const mapKey = `${row.machine_id}\0${projectKey}`;
+      const prev = merged.get(mapKey);
+      if (!prev) {
+        merged.set(mapKey, {
+          ...row,
+          project_key: projectKey,
+          remote,
+          sessions: Number(row.sessions),
+        });
+      } else {
+        prev.name = prev.name || row.name;
+        prev.root = prev.root ?? row.root;
+        prev.remote = prev.remote ?? remote;
+        prev.sessions = Number(prev.sessions) + Number(row.sessions);
+      }
+    }
+    return [...merged.values()];
   }
 
   /** One machine's figures for the window the Usage screen asks for; null for an unknown machine. */
