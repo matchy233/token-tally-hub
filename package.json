@@ -3,9 +3,12 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "workspaces": ["packages/*", "apps/*"],
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
   "scripts": {
-    "build": "bun run --filter @token-tally/protocol build && bun run --filter @token-tally/hub-client build && bun run --filter @token-tally/hub build && bun run --filter @token-tally/agent build && bun run --filter @token-tally/web build",
+    "build": "bun run --filter @token-tally/web build",
     "typecheck": "bun run --filter '*' typecheck",
     "test": "bun test",
     "dev:hub": "bun run --filter @token-tally/hub dev",
@@ -14,7 +17,6 @@
   },
   "devDependencies": {
     "@types/node": "^24.19.4",
-    "tsx": "^4.19.3",
     "typescript": "^5.9.3"
   }
 }
