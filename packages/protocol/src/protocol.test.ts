@@ -117,6 +117,8 @@ describe("protocol schemas", () => {
       "ssh://git@github.com/org/repo.git",
     );
     expect(sanitizeRemoteUrl("git:pw@github.com:org/repo.git")).toBe("git@github.com:org/repo.git");
+    expect(sanitizeRemoteUrl("git:p@ss:word@github.com:org/repo.git")).toBe("git@github.com:org/repo.git");
+    expect(sanitizeRemoteUrl(":secret@github.com:org/repo.git")).toBe("github.com:org/repo.git");
     expect(sanitizeRemoteUrl(null)).toBeNull();
   });
 });

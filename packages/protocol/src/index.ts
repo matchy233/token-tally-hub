@@ -439,7 +439,17 @@ export function sanitizeRemoteUrl(remote: string | null): string | null {
     const keepUser = scheme.toLowerCase() === "ssh" && user ? `${user}@` : "";
     return `${scheme}://${keepUser}${host}${path}`;
   }
-  const scp = /^([^-@/\\:\s][^/\\:\s:@]*):[^@/\\:\s]*@([^@:/\\\s]+:.+)$/.exec(trimmed);
-  if (scp !== null) return `${scp[1]}@${scp[2]}`;
+  const at = trimmed.lastIndexOf("@");
+  if (at > 0) {
+    const userinfo = trimmed.slice(0, at);
+    const hostAndPath = trimmed.slice(at + 1);
+    if (/^(?:\[[0-9a-f:.]+\]|[^@:/\\\s[\]]+):\/?[^\s]+$/i.test(hostAndPath)) {
+      const colon = userinfo.indexOf(":");
+      if (colon !== -1) {
+        const user = userinfo.slice(0, colon);
+        return user ? `${user}@${hostAndPath}` : hostAndPath;
+      }
+    }
+  }
   return trimmed;
 }
