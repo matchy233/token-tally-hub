@@ -1,7 +1,7 @@
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "bun:test";
 import type { UsageService } from "paseo-token-tally/core";
 import type { HubClient } from "@token-tally/hub-client";
 import type { IngestPayload, LeaseRequest } from "@token-tally/protocol";

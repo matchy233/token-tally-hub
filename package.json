@@ -7,7 +7,7 @@
   "scripts": {
     "build": "bun run --filter @token-tally/protocol build && bun run --filter @token-tally/hub-client build && bun run --filter @token-tally/hub build && bun run --filter @token-tally/agent build && bun run --filter @token-tally/web build",
     "typecheck": "bun run --filter '*' typecheck",
-    "test": "vitest run",
+    "test": "bun test",
     "dev:hub": "bun run --filter @token-tally/hub dev",
     "dev:agent": "bun run --filter @token-tally/agent dev",
     "dev:web": "bun run --filter @token-tally/web dev"
@@ -15,7 +15,6 @@
   "devDependencies": {
     "@types/node": "^24.19.4",
     "tsx": "^4.19.3",
-    "typescript": "^5.9.3",
-    "vitest": "^4.1.12"
+    "typescript": "^5.9.3"
   }
 }
