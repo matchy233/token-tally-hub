@@ -6,7 +6,7 @@ Self-hosted multi-machine usage, cost, tool/MCP/skill/subagent activity, and pla
 
 - **`packages/protocol`** — Pure Zod schemas and TypeScript contracts (reusing `paseo-token-tally/contracts`) for UTC hourly ingest, distributed leases, dashboard queries, and widget payloads.
 - **`packages/hub-client`** — Shared typed HTTP client with Bearer auth, AbortSignal timeouts, error classification (`auth` / `rate_limited` / `timeout` / `network`), and Zod response validation.
-- **`apps/hub`** — Node 24 HTTP server + `node:sqlite` storage (sharing one database with `paseo-token-tally/quota`'s `QuotaHistoryStore`), split ingest/read tokens, timezone-aware aggregation, multi-machine deduplication, periodic retention pruning, and static SPA/PWA hosting.
+- **`apps/hub`** — Bun HTTP server + `node:sqlite` storage (sharing one database with `paseo-token-tally/quota`'s `QuotaHistoryStore`), split ingest/read tokens, timezone-aware aggregation, multi-machine deduplication, periodic retention pruning, and static SPA/PWA hosting.
 - **`apps/agent`** — Standalone multi-machine collector daemon (reusing `paseo-token-tally/core`), UTC hour-aligned snapshots with monotonic `seq`, non-overlapping scheduling, per-account quota lease coordination, and exponential backoff.
 - **`apps/web`** — Installable PWA Web Dashboard (`/`) and embeddable frameless widget view (`/widget`) powered by Vite + `react-native-web` + `paseo-token-tally/ui`.
 - **`apps/widget-win`** — Native Windows desktop widget plugin for **BeWidgets** (`.NET 8` / `WinUI 3` / `BeWidgets.Widget 1.7.5.24` / `WebView2`), packaged as `.wpkg` to stay pinned on the desktop layer (`Win+D` safe).
@@ -24,39 +24,45 @@ Self-hosted multi-machine usage, cost, tool/MCP/skill/subagent activity, and pla
 
 ## Quick Start
 
+The toolchain is [Bun](https://bun.com), pinned in `mise.toml`.
+
 ```bash
-pnpm install
-pnpm build
-pnpm test
+mise install
+bun install
+bun run build      # web dashboard
+bun run typecheck
+bun test
 ```
 
 ### 1. Start the Hub (local loopback)
 
 ```bash
-pnpm --filter @token-tally/hub start
+bun run dev:hub
 # Dashboard PWA: http://127.0.0.1:8787/
 # Widget view:   http://127.0.0.1:8787/widget?transparent=1
 ```
 
 ### 2. Run the Agent on each machine
 
+Download the binary for the machine from the [latest release](https://github.com/matchy233/token-tally-hub/releases/latest) (`token-tally-agent-<os>-<arch>`, checksums in `SHA256SUMS`), then:
+
 ```bash
-pnpm --filter @token-tally/agent start -- \
-  --hub-url http://127.0.0.1:8787 \
-  --once
+token-tally-agent --hub-url https://hub.example.ts.net --token "$HUB_INGEST_TOKEN"
 ```
 
-Remove `--once` to run as a continuous daemon (`--interval 120`).
+Add `--once` for a single collection cycle; without it the Agent keeps running (`--interval 120`). The same options can be set with `AGENT_HUB_URL`, `AGENT_INGEST_TOKEN`, and the other `AGENT_*` variables (`--help` lists them). From a checkout, `bun run dev:agent` runs it from source and `bun run compile:agent` builds the binary for the current machine.
 
 ### 3. Docker Compose (Production / Self-Hosted)
+
+The Hub image is published as `ghcr.io/matchy233/token-tally-hub` (linux/amd64, linux/arm64).
 
 ```bash
 cp .env.example .env
 # Edit .env and set distinct HUB_INGEST_TOKEN and HUB_READ_TOKEN
-docker compose -f deploy/docker/docker-compose.yml up -d --build
+docker compose --env-file .env -f deploy/docker/docker-compose.yml up -d
 ```
 
-Docker Compose binds `127.0.0.1:8787:8787` on the host by default; place behind Caddy/Nginx/Tailscale with HTTPS for remote access and PWA installation.
+Docker Compose binds `127.0.0.1:8787:8787` on the host by default; place behind Caddy/Nginx/Tailscale with HTTPS for remote access and PWA installation. Add `--build` to build the image from the checkout instead of pulling it.
 
 ### 4. Native Desktop Widgets
 
