@@ -6,6 +6,7 @@ import {
   IngestPayloadSchema,
   LeaseRequestSchema,
   parseUtcHourBucketMs,
+  sanitizeProjectKey,
   sanitizeRemoteUrl,
 } from "./index.js";
 
@@ -123,5 +124,10 @@ describe("protocol schemas", () => {
     );
     expect(sanitizeRemoteUrl(":secret@github.com:org/repo.git")).toBe("github.com:org/repo.git");
     expect(sanitizeRemoteUrl(null)).toBeNull();
+    expect(sanitizeProjectKey("git:git/examplepass%40github.com%3aorg/repo")).toBe(
+      "git:github.com/org/repo",
+    );
+    expect(sanitizeProjectKey("git:git:pw@github.com:org/repo.git")).toBe("git:github.com/org/repo");
+    expect(sanitizeProjectKey("git:github.com/%40scope/repo")).toBe("git:github.com/%40scope/repo");
   });
 });

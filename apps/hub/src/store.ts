@@ -6,6 +6,7 @@ import {
   HUB_SCHEMA_VERSION,
   hasIncompleteSource,
   parseUtcHourBucketMs,
+  sanitizeProjectKey,
   sanitizeRemoteUrl,
   type ActivityBucket,
   type ActivityKind,
@@ -557,7 +558,7 @@ export class HubStore {
             b.provider,
             b.bucket,
             b.model,
-            b.project ?? "",
+            b.project ? sanitizeProjectKey(b.project) : "",
             b.agent ?? "",
             b.records,
             b.totals.cachedInputTokens,
@@ -573,7 +574,7 @@ export class HubStore {
         b.bucket,
         bucketMs,
         b.model,
-        b.project ?? "",
+        b.project ? sanitizeProjectKey(b.project) : "",
         b.agent ?? "",
         b.totals.uncachedInputTokens,
         b.totals.cachedInputTokens,
@@ -655,7 +656,7 @@ export class HubStore {
             payload.machineId,
             a.provider,
             a.bucket,
-            a.project ?? "",
+            a.project ? sanitizeProjectKey(a.project) : "",
             a.agent ?? "",
             a.kind,
             a.namespace ?? "",
@@ -673,7 +674,7 @@ export class HubStore {
         a.provider,
         a.bucket,
         bucketMs,
-        a.project ?? "",
+        a.project ? sanitizeProjectKey(a.project) : "",
         a.agent ?? "",
         a.kind,
         a.namespace ?? "",
@@ -751,7 +752,7 @@ export class HubStore {
     for (const [key, proj] of Object.entries(projects)) {
       stmt.run(
         machineId,
-        key,
+        sanitizeProjectKey(key),
         proj.name,
         proj.root ?? null,
         sanitizeRemoteUrl(proj.remote ?? null),
@@ -844,7 +845,7 @@ export class HubStore {
           bucketMs,
           entry.session,
           attribution ? 1 : 0,
-          attribution?.project ?? null,
+          attribution?.project ? sanitizeProjectKey(attribution.project) : null,
           attribution?.agent ?? null,
           attribution?.inherited ? 1 : 0,
         );
@@ -872,7 +873,7 @@ export class HubStore {
         id,
         agent.title,
         agent.provider,
-        agent.project,
+        agent.project ? sanitizeProjectKey(agent.project) : null,
         agent.workspace,
         agent.parentId,
         agent.archived ? 1 : 0,
@@ -935,14 +936,27 @@ export class HubStore {
          WHERE ${range} AND attributed = 1 AND agent IS NULL`,
       )
       .get(...args) as { n: number };
+    const projectSessionRows = this.db
+      .prepare(
+        `SELECT DISTINCT project, session FROM session_hours
+         WHERE ${range} AND project IS NOT NULL`,
+      )
+      .all(...args) as unknown as Array<{ project: string; session: string }>;
+    const projectSessions = new Map<string, Set<string>>();
+    for (const r of projectSessionRows) {
+      const cleanKey = sanitizeProjectKey(r.project);
+      let set = projectSessions.get(cleanKey);
+      if (!set) {
+        set = new Set<string>();
+        projectSessions.set(cleanKey, set);
+      }
+      set.add(r.session);
+    }
     return {
       byProvider: counts(
         `SELECT provider AS key, COUNT(DISTINCT session) AS n FROM session_hours WHERE ${range} GROUP BY provider`,
       ),
-      byProject: counts(
-        `SELECT project AS key, COUNT(DISTINCT session) AS n FROM session_hours
-         WHERE ${range} AND project IS NOT NULL GROUP BY project`,
-      ),
+      byProject: new Map([...projectSessions.entries()].map(([k, set]) => [k, set.size])),
       byAgent: new Map(
         agentRows.map((r) => [r.key, { sessions: Number(r.n), childSessions: Number(r.children) }]),
       ),
@@ -973,7 +987,7 @@ export class HubStore {
           {
             title: r.title,
             provider: r.provider,
-            project: r.project,
+            project: r.project ? sanitizeProjectKey(r.project) : null,
             workspace: r.workspace,
             parentId: r.parent_id,
             archived: Number(r.archived) === 1,
@@ -1183,7 +1197,8 @@ export class HubStore {
     const usageMap = new Map<string, UsageBucket>();
     for (const r of usageRows) {
       const localBucket = formatBucketInTimeZone(Number(r.bucket_ms), timeZone, resolution);
-      const key = `${localBucket}\0${r.provider}\0${r.model}\0${r.project}\0${r.agent}`;
+      const project = r.project ? sanitizeProjectKey(r.project) : "";
+      const key = `${localBucket}\0${r.provider}\0${r.model}\0${project}\0${r.agent}`;
       const existing = usageMap.get(key);
       const rowPriced =
         r.priced_cached_input_tokens === null || r.priced_cached_input_tokens === undefined
@@ -1197,7 +1212,7 @@ export class HubStore {
           bucket: localBucket,
           provider: r.provider,
           model: r.model,
-          ...(r.project ? { project: r.project } : {}),
+          ...(project ? { project } : {}),
           ...(r.agent ? { agent: r.agent } : {}),
           totals: {
             uncachedInputTokens: Number(r.uncached_input_tokens),
@@ -1270,7 +1285,8 @@ export class HubStore {
     const activityMap = new Map<string, ActivityEntry>();
     for (const a of activityRows) {
       const localBucket = formatBucketInTimeZone(Number(a.bucket_ms), timeZone, resolution);
-      const key = `${localBucket}\0${a.provider}\0${a.project}\0${a.agent}\0${a.kind}\0${a.namespace}\0${a.name}`;
+      const project = a.project ? sanitizeProjectKey(a.project) : "";
+      const key = `${localBucket}\0${a.provider}\0${project}\0${a.agent}\0${a.kind}\0${a.namespace}\0${a.name}`;
       const rowCalls = Number(a.calls);
       const rowErrors = Number(a.errors);
       const rowDurationMs = Number(a.duration_ms);
@@ -1286,7 +1302,7 @@ export class HubStore {
           bucket: {
             bucket: localBucket,
             provider: a.provider,
-            ...(a.project ? { project: a.project } : {}),
+            ...(project ? { project } : {}),
             ...(a.agent ? { agent: a.agent } : {}),
             kind: a.kind,
             ...(a.namespace ? { namespace: a.namespace } : {}),
@@ -1385,7 +1401,11 @@ export class HubStore {
     const rows = this.db
       .prepare(`SELECT machine_id, project_key, name, root, remote, sessions FROM machine_projects ${where}`)
       .all(...(machineId ? [machineId] : [])) as unknown as RawProjectRow[];
-    return rows.map((row) => ({ ...row, remote: sanitizeRemoteUrl(row.remote) }));
+    return rows.map((row) => ({
+      ...row,
+      project_key: sanitizeProjectKey(row.project_key),
+      remote: sanitizeRemoteUrl(row.remote),
+    }));
   }
 
   /** One machine's figures for the window the Usage screen asks for; null for an unknown machine. */

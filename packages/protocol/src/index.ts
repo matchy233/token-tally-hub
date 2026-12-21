@@ -453,3 +453,48 @@ export function sanitizeRemoteUrl(remote: string | null): string | null {
   }
   return trimmed;
 }
+
+const ENCODED_SCP_PROJECT_KEY = /^git:[^/]+\/.*%40([^/%]+)%3a(.+)$/i;
+
+function decodeSafe(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+function canonicalKeyPath(path: string): string {
+  return path
+    .replace(/^\/+/, "")
+    .replace(/\/+$/, "")
+    .replace(/\.git$/i, "")
+    .split("/")
+    .filter(Boolean)
+    .map((segment) => encodeURIComponent(decodeSafe(segment).toLowerCase()).toLowerCase())
+    .join("/");
+}
+
+/** Ensures a persisted `git:` project key never retains embedded credentials. */
+export function sanitizeProjectKey(key: string): string {
+  if (!key.startsWith("git:")) return key;
+  const encodedScp = ENCODED_SCP_PROJECT_KEY.exec(key);
+  if (encodedScp !== null) {
+    const host = decodeSafe(encodedScp[1]!).toLowerCase();
+    const path = canonicalKeyPath(encodedScp[2]!);
+    return `git:${host}/${path}`;
+  }
+  if (key.includes("@")) {
+    const cleaned = sanitizeRemoteUrl(key.slice(4)) ?? key.slice(4);
+    const scp = /^(?:[^@:/\\\s]+@)?(\[[0-9a-f:.]+\]|[^@:/\\\s[\]]+):(.+)$/i.exec(cleaned);
+    if (scp !== null) {
+      return `git:${scp[1]!.toLowerCase()}/${canonicalKeyPath(scp[2]!)}`;
+    }
+    const url = /^[a-z][a-z0-9+.-]*:\/\/(?:[^/?#]*@)?([^/?#]+)(\/[^?#]*)?/i.exec(cleaned);
+    if (url !== null && url[2]) {
+      return `git:${url[1]!.toLowerCase()}/${canonicalKeyPath(url[2])}`;
+    }
+    return `git:${cleaned.toLowerCase()}`;
+  }
+  return key;
+}

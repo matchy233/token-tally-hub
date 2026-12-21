@@ -1139,18 +1139,71 @@ describe("Hub HTTP server split-token auth & end-to-end client", () => {
     }
   });
 
-  it("strips credentials from uploaded project remotes before storing and serving", () => {
+  it("strips credentials from uploaded project remotes and legacy encoded keys across tables", () => {
     const store = new HubStore({ dbPath: ":memory:", retentionDays: 180 });
     try {
       const nowMs = Date.parse("2026-12-20T12:00:00.000Z");
+      const dirtyKey = "git:git/examplepass%40github.com%3aacme/demo";
+      const cleanKey = "git:github.com/acme/demo";
       store.ingest(
         makeIngest({
+          usageBuckets: [
+            {
+              bucket: "2026-12-19T17",
+              provider: "claude",
+              model: "claude-opus-4-6",
+              project: dirtyKey,
+              agent: "agt-1",
+              totals: {
+                uncachedInputTokens: 100,
+                cachedInputTokens: 0,
+                cacheCreationTokens: 0,
+                outputTokens: 50,
+                reasoningTokens: 0,
+              },
+              costUsd: 0.25,
+              categoryCostUsd: { input: 0.1, cacheRead: 0, cacheWrite: 0, output: 0.15 },
+              cacheSavingsUsd: 0,
+              records: 1,
+              unpricedRecords: 0,
+            },
+          ],
+          activityBuckets: [
+            {
+              bucket: "2026-12-19T17",
+              provider: "claude",
+              kind: "tool",
+              name: "read_file",
+              project: dirtyKey,
+              agent: "agt-1",
+              calls: 2,
+              errors: 0,
+            },
+          ],
           projects: {
-            "git:github.com/acme/demo": {
+            [dirtyKey]: {
               name: "demo",
               root: null,
               remote: "https://alice:ghp_secret@github.com/acme/demo.git?token=1",
               sessions: 1,
+            },
+          },
+          sessionHours: [
+            {
+              provider: "claude",
+              session: "sess-1",
+              hours: ["2026-12-19T17"],
+              attribution: { project: dirtyKey, agent: "agt-1", inherited: false },
+            },
+          ],
+          agents: {
+            "agt-1": {
+              title: "Demo agent",
+              provider: "claude",
+              project: dirtyKey,
+              workspace: null,
+              parentId: null,
+              archived: false,
             },
           },
         }),
@@ -1166,9 +1219,12 @@ describe("Hub HTTP server split-token auth & end-to-end client", () => {
         },
         nowMs,
       );
-      expect(usage?.projects?.["git:github.com/acme/demo"]?.remote).toBe(
-        "https://github.com/acme/demo.git",
-      );
+      expect(usage?.projects?.[cleanKey]?.remote).toBe("https://github.com/acme/demo.git");
+      expect(usage?.projects?.[cleanKey]?.sessions).toBe(1);
+      expect(usage?.projects?.[dirtyKey]).toBeUndefined();
+      expect(usage?.buckets[0]?.project).toBe(cleanKey);
+      expect(usage?.activityBuckets?.[0]?.project).toBe(cleanKey);
+      expect(usage?.agents?.["agt-1"]?.project).toBe(cleanKey);
     } finally {
       store.close();
     }

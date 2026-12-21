@@ -24,6 +24,7 @@ import {
   HUB_SCHEMA_VERSION,
   ceilToUtcHourMs,
   hasIncompleteSource,
+  sanitizeProjectKey,
   sanitizeRemoteUrl,
   type CreditRedemptionInput,
   type IngestPayload,
@@ -403,21 +404,29 @@ export class AgentCollector {
       : ALL_PROVIDERS.filter((p) => p !== "cursor");
     const allowedProviderSet = new Set<UsageProvider>(reportedProviders);
 
-    const usageBuckets: UtcUsageBucket[] = summary.buckets.filter(
-      (b): b is UtcUsageBucket => allowedProviderSet.has(b.provider) && UTC_HOUR.test(b.bucket),
-    );
-    const activityBuckets: UtcActivityBucket[] = (summary.activityBuckets ?? []).filter(
-      (a): a is UtcActivityBucket => allowedProviderSet.has(a.provider) && UTC_HOUR.test(a.bucket),
-    );
+    const usageBuckets: UtcUsageBucket[] = summary.buckets
+      .filter((b): b is UtcUsageBucket => allowedProviderSet.has(b.provider) && UTC_HOUR.test(b.bucket))
+      .map((b) => (b.project ? { ...b, project: sanitizeProjectKey(b.project) } : b));
+    const activityBuckets: UtcActivityBucket[] = (summary.activityBuckets ?? [])
+      .filter(
+        (a): a is UtcActivityBucket => allowedProviderSet.has(a.provider) && UTC_HOUR.test(a.bucket),
+      )
+      .map((a) => (a.project ? { ...a, project: sanitizeProjectKey(a.project) } : a));
     const sessionHours: SessionHours[] = (summary.sessionPresence ?? []).flatMap((s) => {
       const hours = s.buckets.filter((bucket) => UTC_HOUR.test(bucket));
       if (!allowedProviderSet.has(s.provider) || hours.length === 0) return [];
+      const attribution = s.attribution
+        ? {
+            ...s.attribution,
+            project: s.attribution.project ? sanitizeProjectKey(s.attribution.project) : null,
+          }
+        : null;
       return [
         {
           provider: s.provider,
           session: sessionKey(s.provider, s.sessionId),
           hours,
-          attribution: s.attribution,
+          attribution,
         },
       ];
     });
@@ -425,7 +434,10 @@ export class AgentCollector {
     for (const [id, { sessions: _sessions, childSessions: _children, ...agent }] of Object.entries(
       summary.agents ?? {},
     )) {
-      agents[id] = agent;
+      agents[id] = {
+        ...agent,
+        project: agent.project ? sanitizeProjectKey(agent.project) : null,
+      };
     }
 
     const cursorAccountId = this.enableCursorRemote
@@ -484,7 +496,7 @@ export class AgentCollector {
         ? {
             projects: Object.fromEntries(
               Object.entries(summary.projects).map(([key, project]) => [
-                key,
+                sanitizeProjectKey(key),
                 { ...project, remote: sanitizeRemoteUrl(project.remote) },
               ]),
             ),
