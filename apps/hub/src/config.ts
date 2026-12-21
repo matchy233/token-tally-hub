@@ -1,9 +1,13 @@
 import * as NodePath from "node:path";
 
+/** `off`: the network in front of the Hub (e.g. a tailnet) is the only access control. */
+export type HubAuth = "tokens" | "off";
+
 export interface HubConfig {
   readonly host: string;
   readonly port: number;
   readonly dbPath: string;
+  readonly auth: HubAuth;
   readonly ingestToken: string | null;
   readonly readToken: string | null;
   readonly corsOrigins: readonly string[];
@@ -25,11 +29,13 @@ export function isLoopbackHost(host: string): boolean {
  * Enforces P0-2 security policy: binding a non-loopback address without explicit
  * split ingest + read tokens fails fast at startup.
  */
-export function validateHubSecurity(config: Pick<HubConfig, "host" | "ingestToken" | "readToken">): {
+export function validateHubSecurity(
+  config: Pick<HubConfig, "host" | "auth" | "ingestToken" | "readToken">,
+): {
   readonly warnings: string[];
 } {
   const warnings: string[] = [];
-  if (!isLoopbackHost(config.host)) {
+  if (config.auth !== "off" && !isLoopbackHost(config.host)) {
     const missing: string[] = [];
     if (!config.ingestToken) missing.push("HUB_INGEST_TOKEN");
     if (!config.readToken) missing.push("HUB_READ_TOKEN");
@@ -60,6 +66,13 @@ function cleanToken(value: string | undefined): string | null {
   return trimmed && trimmed.length > 0 ? trimmed : null;
 }
 
+function parseAuth(value: string | undefined): HubAuth {
+  const normalized = value?.trim().toLowerCase() ?? "";
+  if (normalized === "" || normalized === "tokens") return "tokens";
+  if (normalized === "off") return "off";
+  throw new Error(`HUB_AUTH must be "tokens" or "off", got "${value}".`);
+}
+
 export function loadHubConfig(
   env: NodeJS.ProcessEnv = process.env,
   cwd: string = process.cwd(),
@@ -68,8 +81,12 @@ export function loadHubConfig(
   const port = parseIntEnv(env["HUB_PORT"], 8787, 1, 65535);
   const dataDir = env["HUB_DATA_DIR"]?.trim() || NodePath.join(cwd, "data");
   const dbPath = env["HUB_DB_PATH"]?.trim() || NodePath.join(dataDir, "hub.sqlite");
+  const auth = parseAuth(env["HUB_AUTH"]);
   const ingestToken = cleanToken(env["HUB_INGEST_TOKEN"]);
   const readToken = cleanToken(env["HUB_READ_TOKEN"]);
+  if (auth === "off" && (ingestToken || readToken)) {
+    throw new Error("HUB_AUTH=off conflicts with HUB_INGEST_TOKEN/HUB_READ_TOKEN; remove the tokens or the setting.");
+  }
   const corsOrigins = (env["HUB_CORS_ORIGINS"] ?? "")
     .split(",")
     .map((s) => s.trim())
@@ -84,6 +101,7 @@ export function loadHubConfig(
     host,
     port,
     dbPath,
+    auth,
     ingestToken,
     readToken,
     corsOrigins,

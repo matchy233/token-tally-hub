@@ -16,6 +16,7 @@ Self-hosted multi-machine usage, cost, tool/MCP/skill/subagent activity, and pla
 
 - **Loopback by default**: Hub binds `127.0.0.1:8787` by default. Binding a non-loopback address without **both** `HUB_INGEST_TOKEN` and `HUB_READ_TOKEN` refuses to start.
 - **Split tokens**: `HUB_INGEST_TOKEN` grants write access (`/api/v1/ingest`, `/api/v1/lease`); `HUB_READ_TOKEN` grants read-only access (`/api/v1/dashboard`, `/api/v1/quota`, `/api/v1/widget`).
+- **Trusted network**: when only a private network such as a tailnet can reach the Hub, set `HUB_AUTH=off` and leave both tokens unset; the Hub then serves and accepts data without tokens. Setting tokens together with `HUB_AUTH=off` is rejected at startup.
 - **Collection behavior**:
   - By default, `apps/agent` only performs local read-only transcript scanning and passive Codex rollout rate-limit extraction—no provider account endpoints are called.
   - Cursor remote usage fetching requires explicit `--enable-cursor-remote`.

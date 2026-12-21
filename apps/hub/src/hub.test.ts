@@ -87,6 +87,39 @@ describe("Hub security policy (P0-2)", () => {
     });
     expect(ok.warnings).toHaveLength(0);
   });
+
+  it("lets an operator on a trusted network turn token auth off with HUB_AUTH=off", () => {
+    const open = loadHubConfig({ HUB_HOST: "0.0.0.0", HUB_AUTH: "off" }, process.cwd());
+    expect(open.auth).toBe("off");
+    expect(() => validateHubSecurity(open)).not.toThrow();
+
+    const defaulted = loadHubConfig({ HUB_HOST: "0.0.0.0" }, process.cwd());
+    expect(defaulted.auth).toBe("tokens");
+    expect(() => validateHubSecurity(defaulted)).toThrow(/HUB_INGEST_TOKEN/);
+
+    expect(() => loadHubConfig({ HUB_AUTH: "off", HUB_READ_TOKEN: "x" }, process.cwd())).toThrow(/HUB_AUTH=off/);
+    expect(() => loadHubConfig({ HUB_AUTH: "maybe" }, process.cwd())).toThrow(/HUB_AUTH/);
+  });
+});
+
+describe("Hub HTTP server with HUB_AUTH=off", () => {
+  it("accepts ingest and serves the dashboard without any token", async () => {
+    const store = new HubStore({ dbPath: ":memory:" });
+    const config = { ...loadHubConfig({ HUB_HOST: "0.0.0.0", HUB_AUTH: "off" }, process.cwd()), port: 0 };
+    validateHubSecurity(config);
+    const server = createHubHttpServer({ store, config, now: () => Date.parse("2026-12-19T20:00:00.000Z") });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("Expected TCP address");
+    try {
+      const client = createHubClient({ baseUrl: `http://127.0.0.1:${address.port}` });
+      expect((await client.ingest(makeIngest())).accepted).toBe(true);
+      expect((await client.getDashboard({ range: "7d", tz: "UTC" })).machines).toHaveLength(1);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      store.close();
+    }
+  });
 });
 
 describe("HubStore correctness (P1-1..P1-4, P2-1)", () => {

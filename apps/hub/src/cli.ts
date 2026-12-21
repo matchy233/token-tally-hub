@@ -64,8 +64,10 @@ async function main(): Promise<void> {
     });
   });
 
+  const authState = (token: string | null) =>
+    config.auth === "off" ? "off" : token ? "enabled" : "open-loopback";
   console.log(
-    `[hub] Listening on http://${config.host}:${config.port} (db=${config.dbPath}, web=${config.webDistDir ?? "disabled"}, ingestAuth=${config.ingestToken ? "enabled" : "open-loopback"}, readAuth=${config.readToken ? "enabled" : "open-loopback"})`,
+    `[hub] Listening on http://${config.host}:${config.port} (db=${config.dbPath}, web=${config.webDistDir ?? "disabled"}, ingestAuth=${authState(config.ingestToken)}, readAuth=${authState(config.readToken)})`,
   );
 
   const shutdown = (signal: string) => {
