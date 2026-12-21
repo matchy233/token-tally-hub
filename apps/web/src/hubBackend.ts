@@ -19,10 +19,10 @@ const readOnly = (): Promise<never> => Promise.reject(new Error(READ_ONLY));
 
 const READ_ONLY_SETTINGS: SettingsTransport = { read: readOnly, write: readOnly, reset: readOnly };
 
-// Sync: paseo-token-tally/client/aggregate.ts PROVIDER_LABELS (kept here so hubBackend stays runtime-free of react-native).
+// Sync: paseo-token-tally/client/{claudeLogins,antigravityLogins}.ts use "Claude" / "Antigravity".
 const PROVIDER_LABELS: Record<UsageProvider, string> = {
   codex: "Codex",
-  claude: "Claude Code",
+  claude: "Claude",
   grok: "Grok Build",
   cursor: "Cursor",
   opencode: "OpenCode",
@@ -110,6 +110,16 @@ function liveAccountKeys(readings: readonly HubLimitsReading[]): ReadonlySet<str
   return keys;
 }
 
+function isGenericFallbackKey(provider: UsageProvider, accountKey: string): boolean {
+  const key = accountKey.trim().toLowerCase();
+  return (
+    key === provider ||
+    key === `${provider}-local` ||
+    key === `${provider}-passive` ||
+    key === "default"
+  );
+}
+
 /** Merges live account readings with history-only accounts from agents that do not upload live limits. */
 export function mergeLimitsReadings(
   live: readonly HubLimitsReading[],
@@ -117,10 +127,20 @@ export function mergeLimitsReadings(
   nowMs: number,
 ): LimitsReading {
   const covered = liveAccountKeys(live);
+  const liveProviders = new Set<UsageProvider>();
+  for (const reading of live) {
+    const provider = knownProvider(reading.providerId);
+    if (provider !== null) liveProviders.add(provider);
+  }
   const uncoveredSeries = historySeries.filter((entry) => {
     const byKey = `${entry.provider}\0${entry.accountKey.trim().toLowerCase()}`;
     const byLabel = `${entry.provider}\0${entry.accountLabel.trim().toLowerCase()}`;
-    return !covered.has(byKey) && !covered.has(byLabel);
+    if (covered.has(byKey) || covered.has(byLabel)) return false;
+    // Generic keys (e.g. "claude", "codex-passive") attach to live cards via readQuotaHistory instead of spawning extra cards.
+    if (liveProviders.has(entry.provider) && isGenericFallbackKey(entry.provider, entry.accountKey)) {
+      return false;
+    }
+    return true;
   });
   const fallback = limitsFromQuotaHistory(uncoveredSeries, nowMs);
   return {

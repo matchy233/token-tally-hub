@@ -191,6 +191,24 @@ describe("hubUsageBackend", () => {
             bars: [],
             resets: [],
           },
+          // Generic fallback series when provider already has a live account -> must NOT duplicate
+          {
+            provider: "claude",
+            accountKey: "claude",
+            accountLabel: "Claude",
+            planLabel: null,
+            windowId: "five_hour",
+            windowLabel: "5h",
+            durationSeconds: 18000,
+            currentRemainingPct: 80,
+            nextResetAtMs: null,
+            historyThroughMs: Date.parse("2026-12-19T22:00:00.000Z"),
+            mostRecentResetAtMs: null,
+            mostRecentResetObserved: false,
+            mostRecentResetReason: null,
+            bars: [],
+            resets: [],
+          },
           // History-only account from older agent -> MUST be included!
           {
             provider: "codex",
