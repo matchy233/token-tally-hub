@@ -1,5 +1,6 @@
 services:
   hub:
+    image: ghcr.io/matchy233/token-tally-hub:latest
     build:
       context: ../..
       dockerfile: deploy/docker/Dockerfile
