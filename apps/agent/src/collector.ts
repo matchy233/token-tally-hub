@@ -34,10 +34,11 @@ import {
   resolveCursorAccountId,
 } from "./identity.js";
 import type { AgentStateStore } from "./state.js";
+import packageJson from "../package.json" with { type: "json" };
 
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
-const AGENT_VERSION = "0.1.0";
+const AGENT_VERSION = packageJson.version;
 
 const ALL_PROVIDERS: readonly UsageProvider[] = [
   "claude",

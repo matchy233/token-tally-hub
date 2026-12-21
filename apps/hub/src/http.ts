@@ -12,8 +12,9 @@ import {
 } from "@token-tally/protocol";
 import type { HubConfig } from "./config.js";
 import type { HubStore } from "./store.js";
+import packageJson from "../package.json" with { type: "json" };
 
-const HUB_VERSION = "0.1.0";
+const HUB_VERSION = packageJson.version;
 
 const MIME_TYPES: Readonly<Record<string, string>> = {
   ".html": "text/html; charset=utf-8",
