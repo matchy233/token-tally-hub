@@ -122,6 +122,58 @@ describe("Hub HTTP server with HUB_AUTH=off", () => {
   });
 });
 
+describe("Hub HTTP server for the Usage screen", () => {
+  it("lists machines and answers one machine's summary for the window the screen asks for", async () => {
+    const store = new HubStore({ dbPath: ":memory:", retentionDays: 120 });
+    const config = { ...loadHubConfig({}, process.cwd()), port: 0 };
+    const server = createHubHttpServer({ store, config, now: () => Date.parse("2026-12-19T20:00:00.000Z") });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("Expected TCP address");
+    try {
+      const client = createHubClient({ baseUrl: `http://127.0.0.1:${address.port}` });
+      await client.ingest(makeIngest());
+      const mini = makeIngest({ machineId: "mini", machineName: "Mini" });
+      await client.ingest({
+        ...mini,
+        usageBuckets: mini.usageBuckets.map((entry) => ({ ...entry, costUsd: 1.5 })),
+      });
+
+      const listed = await client.getMachines();
+      expect(listed.machines.map((m) => m.machineName).sort()).toEqual(["Match Desktop", "Mini"]);
+      expect(listed.retentionDays).toBe(120);
+
+      const day = {
+        since: "2026-12-19T05:00:00.000Z",
+        until: "2026-12-20T05:00:00.000Z",
+        resolution: "hour" as const,
+        timeZone: "America/New_York",
+      };
+      const desk = await client.getUsageSummary({ machineId: "pc-1", ...day });
+      expect(desk.buckets.map((b) => [b.bucket, b.costUsd])).toEqual([["2026-12-19T12", 0.25]]);
+      expect(desk.sources.map((s) => s.storeId)).toEqual(["shared-store-1"]);
+      const miniDay = await client.getUsageSummary({ machineId: "mini", ...day });
+      expect(miniDay.buckets.map((b) => b.costUsd)).toEqual([1.5]);
+
+      const before = await client.getUsageSummary({
+        ...day,
+        machineId: "pc-1",
+        since: "2026-12-18T05:00:00.000Z",
+        until: "2026-12-19T05:00:00.000Z",
+      });
+      expect(before.buckets).toEqual([]);
+
+      await expect(client.getUsageSummary({ ...day, machineId: "nope" })).rejects.toThrow(/404/);
+
+      const fiveHours = await client.getQuotaHistory({ days: 1, bucketMinutes: 10 });
+      expect(fiveHours.bucketMinutes).toBe(10);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      store.close();
+    }
+  });
+});
+
 describe("HubStore correctness (P1-1..P1-4, P2-1)", () => {
   const stores: HubStore[] = [];
   afterEach(() => {

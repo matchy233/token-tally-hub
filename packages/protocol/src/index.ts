@@ -19,6 +19,7 @@ import {
   UsageProvider,
   UsageResolution,
   UsageSummary,
+  UsageSummaryInput,
 } from "paseo-token-tally/contracts";
 
 export {
@@ -41,6 +42,7 @@ export {
   UsageProvider,
   UsageResolution,
   UsageSummary,
+  UsageSummaryInput,
 };
 export type UsageProject = z.infer<typeof UsageProject>;
 
@@ -192,6 +194,19 @@ export const MachineSummarySchema = z.object({
   providers: z.array(UsageProvider),
 });
 export type MachineSummary = z.infer<typeof MachineSummarySchema>;
+
+export const MachinesPayloadSchema = z.object({
+  machines: z.array(MachineSummarySchema),
+  /** Days of history the Hub keeps (`HUB_RETENTION_DAYS`). */
+  retentionDays: z.number().int().positive(),
+});
+export type MachinesPayload = z.infer<typeof MachinesPayloadSchema>;
+
+/** The Usage screen's summary request for one machine. */
+export const MachineUsageQuerySchema = UsageSummaryInput.omit({ refresh: true }).extend({
+  machineId: MachineIdSchema,
+});
+export type MachineUsageQuery = z.infer<typeof MachineUsageQuerySchema>;
 
 export const DashboardPayloadSchema = z.object({
   generatedAt: z.string(),

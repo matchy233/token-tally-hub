@@ -7,6 +7,7 @@ import {
   IngestPayloadSchema,
   isValidTimeZone,
   LeaseRequestSchema,
+  MachineUsageQuerySchema,
   QuotaHistoryInput,
   WidgetQuerySchema,
 } from "@token-tally/protocol";
@@ -230,6 +231,8 @@ export function createHubHttpServer(options: CreateHubServerOptions): NodeHttp.S
       const isReadRoute =
         method === "GET" &&
         (pathname === "/api/v1/dashboard" ||
+          pathname === "/api/v1/machines" ||
+          pathname === "/api/v1/usage-summary" ||
           pathname === "/api/v1/quota" ||
           pathname === "/api/v1/widget");
 
@@ -259,10 +262,35 @@ export function createHubHttpServer(options: CreateHubServerOptions): NodeHttp.S
           return;
         }
 
+        if (pathname === "/api/v1/machines") {
+          sendJson(res, 200, { machines: store.listMachines(now()), retentionDays: store.retentionDays });
+          return;
+        }
+
+        if (pathname === "/api/v1/usage-summary") {
+          const parsed = MachineUsageQuerySchema.safeParse(params);
+          if (!parsed.success) {
+            sendJson(res, 400, { error: "Invalid usage summary query", issues: parsed.error.issues });
+            return;
+          }
+          if (!isValidTimeZone(parsed.data.timeZone)) {
+            sendJson(res, 400, { error: `Invalid IANA time zone: ${parsed.data.timeZone}` });
+            return;
+          }
+          const summary = store.queryMachineUsage(parsed.data, now());
+          if (!summary) {
+            sendJson(res, 404, { error: `Unknown machine: ${parsed.data.machineId}` });
+            return;
+          }
+          sendJson(res, 200, summary);
+          return;
+        }
+
         if (pathname === "/api/v1/quota") {
           const parsed = QuotaHistoryInput.safeParse({
             days: params["days"] ? Number(params["days"]) : undefined,
             bucketHours: params["bucketHours"] ? Number(params["bucketHours"]) : undefined,
+            bucketMinutes: params["bucketMinutes"] ? Number(params["bucketMinutes"]) : undefined,
             provider: params["provider"] || undefined,
           });
           if (!parsed.success) {

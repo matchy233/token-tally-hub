@@ -3,7 +3,9 @@ import {
   HealthResponseSchema,
   IngestResponseSchema,
   LeaseResponseSchema,
+  MachinesPayloadSchema,
   QuotaHistoryOutput,
+  UsageSummary,
   WidgetPayloadSchema,
   type DashboardPayload,
   type DashboardQuery,
@@ -12,6 +14,8 @@ import {
   type IngestResponse,
   type LeaseRequest,
   type LeaseResponse,
+  type MachinesPayload,
+  type MachineUsageQuery,
   type QuotaHistoryInput,
   type WidgetPayload,
   type WidgetQuery,
@@ -60,6 +64,8 @@ export interface HubClient {
   ingest(payload: IngestPayload): Promise<IngestResponse>;
   acquireLease(req: LeaseRequest): Promise<LeaseResponse>;
   getDashboard(query?: Partial<DashboardQuery>): Promise<DashboardPayload>;
+  getMachines(): Promise<MachinesPayload>;
+  getUsageSummary(query: MachineUsageQuery): Promise<UsageSummary>;
   getQuotaHistory(query?: Partial<QuotaHistoryInput>): Promise<QuotaHistoryOutput>;
   getWidget(query?: Partial<WidgetQuery>): Promise<WidgetPayload>;
 }
@@ -222,10 +228,24 @@ export function createHubClient(options: HubClientOptions): HubClient {
       });
       return request("GET", `/api/v1/dashboard${qs}`, DashboardPayloadSchema);
     },
+    getMachines() {
+      return request("GET", "/api/v1/machines", MachinesPayloadSchema);
+    },
+    getUsageSummary(query) {
+      const qs = buildSearchParams({
+        machineId: query.machineId,
+        since: query.since,
+        until: query.until,
+        resolution: query.resolution,
+        timeZone: query.timeZone,
+      });
+      return request("GET", `/api/v1/usage-summary${qs}`, UsageSummary);
+    },
     getQuotaHistory(query = {}) {
       const qs = buildSearchParams({
         days: query.days,
         bucketHours: query.bucketHours,
+        bucketMinutes: query.bucketMinutes,
         provider: query.provider,
       });
       return request("GET", `/api/v1/quota${qs}`, QuotaHistoryOutput);

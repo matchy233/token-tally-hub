@@ -11,6 +11,7 @@ import {
   type IngestResponse,
   type LeaseResponse,
   type MachineSummary,
+  type MachineUsageQuery,
   type ParsedDashboardQuery,
   type ParsedLeaseRequest,
   type ParsedWidgetQuery,
@@ -95,6 +96,15 @@ interface RawSourceRow {
   updated_at_ms: number;
 }
 
+interface RawProjectRow {
+  machine_id: string;
+  project_key: string;
+  name: string;
+  root: string | null;
+  remote: string | null;
+  sessions: number;
+}
+
 function emptyPeriodTotals(): WidgetPeriodTotals {
   return {
     costUsd: 0,
@@ -135,7 +145,7 @@ function addRowToPeriod(target: WidgetPeriodTotals, row: RawUsageRow): WidgetPer
 export class HubStore {
   private readonly db: DatabaseSync;
   private readonly quotaStore: QuotaHistoryStore;
-  private readonly retentionDays: number;
+  readonly retentionDays: number;
   private readonly machineOnlineWindowMs: number;
 
   constructor(options: HubStoreOptions) {
@@ -580,6 +590,7 @@ export class HubStore {
       nowMs,
       days: query.days,
       bucketHours: query.bucketHours,
+      bucketMinutes: query.bucketMinutes,
       provider: query.provider,
     });
   }
@@ -876,6 +887,44 @@ export class HubStore {
     };
   }
 
+  private loadSources(machineId?: string): RawSourceRow[] {
+    const where = machineId ? "WHERE machine_id = ?" : "";
+    return this.db
+      .prepare(
+        `SELECT machine_id, provider, source_id, store_id, account_id, status, sessions, scanned_files, message, updated_at_ms
+         FROM machine_sources ${where}`,
+      )
+      .all(...(machineId ? [machineId] : [])) as unknown as RawSourceRow[];
+  }
+
+  private loadProjects(machineId?: string): RawProjectRow[] {
+    const where = machineId ? "WHERE machine_id = ?" : "";
+    return this.db
+      .prepare(`SELECT machine_id, project_key, name, root, remote, sessions FROM machine_projects ${where}`)
+      .all(...(machineId ? [machineId] : [])) as unknown as RawProjectRow[];
+  }
+
+  /** One machine's figures for the window the Usage screen asks for; null for an unknown machine. */
+  queryMachineUsage(query: MachineUsageQuery, nowMs: number = Date.now()): UsageSummary | null {
+    const known = this.db.prepare(`SELECT 1 FROM machines WHERE machine_id = ?`).get(query.machineId);
+    if (!known) return null;
+    const sinceMs = Date.parse(query.since);
+    const untilMs = Date.parse(query.until);
+    const projects: Record<string, UsageProject> = {};
+    for (const p of this.loadProjects(query.machineId)) {
+      projects[p.project_key] = { name: p.name, root: p.root, remote: p.remote, sessions: Number(p.sessions) };
+    }
+    return this.buildUsageSummary(
+      this.loadUsageRows(sinceMs, untilMs, query.machineId),
+      this.loadActivityRows(sinceMs, untilMs, query.machineId),
+      this.loadSources(query.machineId),
+      projects,
+      query.timeZone,
+      query.resolution,
+      nowMs,
+    );
+  }
+
   queryDashboard(query: ParsedDashboardQuery, nowMs: number = Date.now()): DashboardPayload {
     const { sinceMs, untilMs, resolution } = resolveRangeWindow(query.range, nowMs, query.tz);
     const machines = this.listMachines(nowMs);
@@ -883,23 +932,8 @@ export class HubStore {
 
     const rawUsage = this.loadUsageRows(sinceMs, untilMs, query.machineId, query.provider);
     const rawActivity = this.loadActivityRows(sinceMs, untilMs, query.machineId, query.provider);
-    const rawSources = this.db
-      .prepare(
-        `SELECT machine_id, provider, source_id, store_id, account_id, status, sessions, scanned_files, message, updated_at_ms
-         FROM machine_sources`,
-      )
-      .all() as unknown as RawSourceRow[];
-
-    const rawProjects = this.db
-      .prepare(`SELECT machine_id, project_key, name, root, remote, sessions FROM machine_projects`)
-      .all() as unknown as Array<{
-      machine_id: string;
-      project_key: string;
-      name: string;
-      root: string | null;
-      remote: string | null;
-      sessions: number;
-    }>;
+    const rawSources = this.loadSources();
+    const rawProjects = this.loadProjects();
 
     const mergedProjects: Record<string, UsageProject> = {};
     const projectsByMachine = new Map<string, Record<string, UsageProject>>();
