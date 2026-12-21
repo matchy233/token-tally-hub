@@ -1,7 +1,8 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { useEffect, useMemo, useState } from "react";
-import { DashboardPage } from "./DashboardPage.js";
 import { loadWebSettings, saveWebSettings, type WebSettings } from "./settings.js";
 import { applyThemeCssVars, resolveTheme, type ThemePreference } from "./theme.js";
+import { UsagePage } from "./UsagePage.js";
 import { WidgetPage } from "./WidgetPage.js";
 
 declare global {
@@ -10,6 +11,8 @@ declare global {
     __TOKEN_TALLY_WIDGET_HUB_URL__?: string;
   }
 }
+
+const queryClient = new QueryClient();
 
 export function App() {
   const [settings, setSettings] = useState<WebSettings>(() => loadWebSettings());
@@ -60,11 +63,6 @@ export function App() {
     saveWebSettings(next);
   };
 
-  const navigate = (to: string) => {
-    window.history.pushState({}, "", to);
-    setPathname(to);
-  };
-
   if (isWidget) {
     // Re-read in-memory host bridge globals when host dispatches `token-tally:widget-config`.
     void hostBridgeTick;
@@ -91,11 +89,8 @@ export function App() {
   }
 
   return (
-    <DashboardPage
-      theme={theme}
-      settings={settings}
-      onUpdateSettings={updateSettings}
-      onOpenWidget={() => navigate("/widget")}
-    />
+    <QueryClientProvider client={queryClient}>
+      <UsagePage theme={theme} settings={settings} onUpdateSettings={updateSettings} />
+    </QueryClientProvider>
   );
 }

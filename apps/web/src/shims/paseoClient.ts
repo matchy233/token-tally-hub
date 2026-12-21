@@ -1,8 +1,29 @@
 import { useState } from "react";
 import type { z } from "zod";
-import type { PluginRpcContract, RpcInput, RpcOutput } from "./paseoCore.js";
+import type { PluginTheme } from "./paseoCore.js";
 
 export type PluginPaseoApi = Record<string, any>;
+
+export interface PluginHostSummary {
+  readonly serverId: string;
+  readonly label: string;
+  readonly status: "online" | "offline";
+}
+
+export interface PluginScreenProps {
+  readonly theme: PluginTheme;
+  readonly layout: { readonly compact: boolean; readonly platform: string };
+  readonly host: { readonly id: string; readonly label: string };
+  readonly openScreen: (target: { readonly screenId: string }) => void;
+  readonly params: Readonly<Record<string, unknown>>;
+  readonly navigation?: {
+    readonly openAgent?: (target: { readonly agentId: string; readonly serverId: string }) => void;
+  };
+}
+
+export interface PluginSurfaceProps {
+  readonly theme: PluginTheme;
+}
 
 export interface SettingsDefinition<S extends z.ZodTypeAny = z.ZodTypeAny> {
   readonly id: string;
@@ -12,42 +33,47 @@ export interface SettingsDefinition<S extends z.ZodTypeAny = z.ZodTypeAny> {
 }
 
 export type SettingsState<T> = {
-  readonly status: "ready" | "invalid";
-  readonly values: T;
-  readonly revision: number;
-  readonly save: (next: T, revision: number) => Promise<void>;
+  readonly status: "ready";
+  readonly values: T | undefined;
+  readonly revision: string;
+  readonly saving: boolean;
+  readonly save: (next: T, revision: string) => Promise<boolean>;
 };
 
-export function useSettings<S extends z.ZodTypeAny>(
-  definition?: SettingsDefinition<S>,
-): SettingsState<z.infer<S>> {
-  const [state, setState] = useState<{ values: z.infer<S>; revision: number }>(() => {
-    const parsed = definition?.schema.safeParse({});
-    return {
-      values: (parsed?.success ? parsed.data : {}) as z.infer<S>,
-      revision: 0,
-    };
-  });
+function storageKey(id: string): string {
+  return `token-tally-settings:${id}`;
+}
 
+function readStored<S extends z.ZodTypeAny>(definition: SettingsDefinition<S>): z.infer<S> | undefined {
+  try {
+    const raw = localStorage.getItem(storageKey(definition.id));
+    if (raw === null) return undefined;
+    const parsed = definition.schema.safeParse(JSON.parse(raw));
+    return parsed.success ? parsed.data : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Paseo keeps device settings for the plugin; the Hub keeps them in this browser. */
+export function useSettings<S extends z.ZodTypeAny>(
+  definition: SettingsDefinition<S>,
+): SettingsState<z.infer<S>> {
+  const [state, setState] = useState(() => ({ values: readStored(definition), revision: 0 }));
   return {
     status: "ready",
     values: state.values,
-    revision: state.revision,
-    save: async (next: z.infer<S>, revision: number) => {
-      setState({ values: next, revision: revision + 1 });
+    revision: String(state.revision),
+    saving: false,
+    save: async (next, revision) => {
+      if (revision !== String(state.revision)) return false;
+      try {
+        localStorage.setItem(storageKey(definition.id), JSON.stringify(next));
+      } catch {
+        // Private browsing can refuse storage; the screen keeps the change for this visit.
+      }
+      setState((current) => ({ values: next, revision: current.revision + 1 }));
+      return true;
     },
   };
-}
-
-export function useRpc<TRpc extends PluginRpcContract<any, any> = PluginRpcContract<any, any>>(
-  _rpc?: TRpc,
-  _options?: unknown,
-): (input?: RpcInput<TRpc>) => Promise<RpcOutput<TRpc>> {
-  return async () => {
-    throw new Error("Paseo RPC is not available in standalone Hub web mode.");
-  };
-}
-
-export function getPluginRpc(): undefined {
-  return undefined;
 }

@@ -1,0 +1,127 @@
+import { createHubClient } from "@token-tally/hub-client";
+import { useQuery } from "@tanstack/react-query";
+import { UsageBackendContext, UsageScreen } from "paseo-token-tally/ui";
+import { useEffect, useMemo, useState } from "react";
+import { hubUsageBackend } from "./hubBackend.js";
+import { resolveEffectiveHubUrl, type WebSettings } from "./settings.js";
+import type { PluginTheme } from "./shims/paseoCore.js";
+
+const COMPACT_QUERY = "(max-width: 767px)";
+const HOST = { id: "hub", label: "Hub" } as const;
+const NO_PARAMS = {};
+
+function useCompact(): boolean {
+  const [compact, setCompact] = useState(() => window.matchMedia?.(COMPACT_QUERY).matches ?? false);
+  useEffect(() => {
+    const query = window.matchMedia?.(COMPACT_QUERY);
+    if (!query) return;
+    const onChange = () => setCompact(query.matches);
+    query.addEventListener("change", onChange);
+    return () => query.removeEventListener("change", onChange);
+  }, []);
+  return compact;
+}
+
+function ConnectionForm({
+  theme,
+  settings,
+  message,
+  onSave,
+}: {
+  readonly theme: PluginTheme;
+  readonly settings: WebSettings;
+  readonly message: string;
+  readonly onSave: (next: WebSettings) => void;
+}) {
+  const [hubUrl, setHubUrl] = useState(settings.hubUrl);
+  const [readToken, setReadToken] = useState(settings.readToken);
+  return (
+    <form
+      onSubmit={(event) => {
+        event.preventDefault();
+        onSave({ ...settings, hubUrl: hubUrl.trim(), readToken: readToken.trim() });
+      }}
+      style={{
+        maxWidth: 420,
+        margin: "15vh auto 0",
+        padding: 20,
+        display: "flex",
+        flexDirection: "column",
+        gap: 12,
+        color: theme.colors.foreground,
+      }}
+    >
+      <div style={{ fontWeight: 600, fontSize: 16 }}>Connect to the Hub</div>
+      <div style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>{message}</div>
+      <input
+        className="tt-input"
+        placeholder={window.location.origin}
+        aria-label="Hub URL"
+        value={hubUrl}
+        onChange={(event) => setHubUrl(event.target.value)}
+      />
+      <input
+        className="tt-input"
+        type="password"
+        placeholder="Read token (HUB_READ_TOKEN)"
+        aria-label="Read token"
+        value={readToken}
+        onChange={(event) => setReadToken(event.target.value)}
+      />
+      <button type="submit" className="tt-btn tt-btn-primary" style={{ alignSelf: "flex-start" }}>
+        Connect
+      </button>
+    </form>
+  );
+}
+
+/** The plugin's Usage screen, fed from the Hub. */
+export function UsagePage({
+  theme,
+  settings,
+  onUpdateSettings,
+}: {
+  readonly theme: PluginTheme;
+  readonly settings: WebSettings;
+  readonly onUpdateSettings: (next: WebSettings) => void;
+}) {
+  const compact = useCompact();
+  const client = useMemo(
+    () =>
+      createHubClient({
+        baseUrl: resolveEffectiveHubUrl(settings.hubUrl),
+        token: settings.readToken || undefined,
+      }),
+    [settings.hubUrl, settings.readToken],
+  );
+  const machines = useQuery({
+    queryKey: ["hub-machines", settings.hubUrl, settings.readToken],
+    queryFn: () => client.getMachines(),
+    staleTime: 60_000,
+    retry: false,
+  });
+  const backend = useMemo(
+    () => (machines.data ? hubUsageBackend(client, machines.data) : null),
+    [client, machines.data],
+  );
+  const layout = useMemo(() => ({ compact, platform: "web" }), [compact]);
+
+  if (machines.error) {
+    return (
+      <ConnectionForm
+        theme={theme}
+        settings={settings}
+        message={machines.error.message}
+        onSave={onUpdateSettings}
+      />
+    );
+  }
+  if (!backend) return null;
+  return (
+    <UsageBackendContext.Provider value={backend}>
+      <div style={{ height: "100dvh", display: "flex", flexDirection: "column" }}>
+        <UsageScreen theme={theme} layout={layout} host={HOST} openScreen={() => {}} params={NO_PARAMS} />
+      </div>
+    </UsageBackendContext.Provider>
+  );
+}

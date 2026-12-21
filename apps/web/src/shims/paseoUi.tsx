@@ -39,11 +39,13 @@ import {
   Server,
   Settings,
   Sliders,
+  SlidersHorizontal,
   Sparkles,
   Sun,
   Tag,
   Terminal,
   Ticket,
+  TriangleAlert,
   TrendingDown,
   TrendingUp,
   Wrench,
@@ -90,11 +92,13 @@ const LUCIDE_MAP: Record<string, LucideIcon> = {
   Server,
   Settings,
   Sliders,
+  SlidersHorizontal,
   Sparkles,
   Sun,
   Tag,
   Terminal,
   Ticket,
+  TriangleAlert,
   TrendingDown,
   TrendingUp,
   Wrench,
@@ -279,6 +283,62 @@ export function useToast() {
     success: (...args: unknown[]) => emit("success", ...args),
     error: (...args: unknown[]) => emit("error", ...args),
   };
+}
+
+export function SettingsSection({
+  title,
+  info,
+  children,
+}: {
+  readonly title: string;
+  readonly info?: ReactNode;
+  readonly children?: ReactNode;
+}) {
+  return (
+    <section style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+      <div style={{ fontWeight: 600, fontSize: 14 }}>{title}</div>
+      {info ? <div style={{ color: "var(--tt-fg-muted)", fontSize: 12 }}>{info}</div> : null}
+      {children}
+    </section>
+  );
+}
+
+export function SettingsCard({ children }: { readonly children?: ReactNode }) {
+  return (
+    <div
+      style={{
+        border: "1px solid var(--tt-border)",
+        borderRadius: 10,
+        display: "flex",
+        flexDirection: "column",
+      }}
+    >
+      {children}
+    </div>
+  );
+}
+
+export function SettingsRow({
+  label,
+  hint,
+  error,
+  children,
+}: {
+  readonly label: ReactNode;
+  readonly hint?: ReactNode;
+  readonly error?: ReactNode;
+  readonly children?: ReactNode;
+}) {
+  return (
+    <div style={{ display: "flex", alignItems: "center", gap: 12, padding: "10px 12px" }}>
+      <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", gap: 2 }}>
+        <div style={{ fontSize: 13 }}>{label}</div>
+        {hint ? <div style={{ color: "var(--tt-fg-muted)", fontSize: 12 }}>{hint}</div> : null}
+        {error ? <div style={{ color: "var(--tt-danger, #d8847b)", fontSize: 12 }}>{error}</div> : null}
+      </div>
+      {children}
+    </div>
+  );
 }
 
 export { ScrollView };
