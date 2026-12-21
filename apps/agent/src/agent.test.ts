@@ -7,6 +7,7 @@ import type { HubClient } from "@token-tally/hub-client";
 import type { IngestPayload, LeaseRequest } from "@token-tally/protocol";
 import { AgentCollector } from "./collector.js";
 import { resolveClaudeIdentity, resolveCodexIdentity } from "./identity.js";
+import { limitsFromUsageReports } from "./limits.js";
 import { AgentStateStore } from "./state.js";
 
 const tmpDirs: string[] = [];
@@ -174,5 +175,178 @@ describe("Agent identity & lease safety (P1-4, P1-5)", () => {
 
     const second = await collector.collectOnce();
     expect(second.ingestResponse?.seq).toBe(2);
+  });
+});
+
+describe("Agent uploads for the Hub's Usage screen", () => {
+  it("sends hashed session hours, agent names and this machine's limits", async () => {
+    const dataDir = makeTmpDir();
+    const sent: IngestPayload[] = [];
+    const asked: Array<{ sessionPresence?: boolean }> = [];
+    const hub = {
+      ingest: async (payload: IngestPayload) => {
+        sent.push(payload);
+        return {
+          accepted: true,
+          stale: false,
+          machineId: payload.machineId,
+          seq: payload.seq,
+          usageBucketsReplaced: 0,
+          activityBucketsReplaced: 0,
+          quotaSnapshotsRecorded: 0,
+          resetsDetected: 0,
+          serverTime: "2026-12-19T18:00:00.000Z",
+        };
+      },
+    } as unknown as HubClient;
+    const usageService: UsageService = {
+      readSummary: async (input) => {
+        asked.push(input);
+        return {
+          readAt: "2026-12-19T18:15:00.000Z",
+          resolution: "hour",
+          timeZone: "UTC",
+          buckets: [],
+          activityBuckets: [],
+          agents: {
+            "ag-1": {
+              title: "Fix the widget",
+              provider: "claude",
+              project: "git:x",
+              workspace: "main",
+              parentId: null,
+              archived: false,
+              sessions: 1,
+              childSessions: 0,
+            },
+          },
+          sessionPresence: [
+            {
+              provider: "claude",
+              sessionId: "raw-session-id",
+              buckets: ["2026-12-19T17", "2026-12-19T18"],
+              attribution: { project: "git:x", agent: "ag-1", inherited: false },
+            },
+            { provider: "cursor", sessionId: "cursor-1", buckets: ["2026-12-19T18"], attribution: null },
+          ],
+          sources: [],
+          pricing: { status: "cached", fetchedAt: null, knownModels: 0 },
+          scanDurationMs: 1,
+        };
+      },
+      flush: async () => {},
+    };
+    const report = {
+      id: "claude:acct",
+      sourceId: "claude",
+      sourceLabel: "Claude",
+      account: { label: "me@example.com" },
+      fetchedAt: "2026-12-19T18:10:00.000Z",
+      successfulAt: "2026-12-19T18:10:00.000Z",
+      report: {
+        status: "available",
+        planLabel: "Max",
+        windows: [{ id: "five_hour", label: "5h", usedPct: 12, resetsAt: "2026-12-19T20:00:00Z" }],
+      },
+    };
+
+    const collector = new AgentCollector({
+      hubClient: hub,
+      stateStore: new AgentStateStore(dataDir, "test-pc"),
+      dataDir,
+      home: dataDir,
+      environment: {},
+      usageService,
+      readUsageReports: async () => [report],
+      now: () => Date.parse("2026-12-19T18:15:30.000Z"),
+    });
+    await collector.collectOnce();
+
+    expect(asked[0]?.sessionPresence).toBe(true);
+    const payload = sent[0]!;
+    expect(payload.sessionHours).toHaveLength(1);
+    const [hours] = payload.sessionHours!;
+    expect(hours).toMatchObject({
+      provider: "claude",
+      hours: ["2026-12-19T17", "2026-12-19T18"],
+      attribution: { project: "git:x", agent: "ag-1", inherited: false },
+    });
+    expect(hours!.session).toMatch(/^[a-f0-9]{32}$/);
+    expect(JSON.stringify(payload)).not.toContain("raw-session-id");
+    expect(payload.agents).toEqual({
+      "ag-1": {
+        title: "Fix the widget",
+        provider: "claude",
+        project: "git:x",
+        workspace: "main",
+        parentId: null,
+        archived: false,
+      },
+    });
+    expect(payload.limits?.map((r) => [r.id, r.displayName, r.windows])).toEqual([
+      ["claude:acct", "Claude (me@example.com)", [{ id: "five_hour", label: "5h", usedPct: 12, resetsAt: "2026-12-19T20:00:00Z" }]],
+    ]);
+    expect(payload.quotaSnapshots).toEqual([
+      expect.objectContaining({ provider: "claude", usedPct: 12, source: "paseo", capturedAtMs: Date.parse("2026-12-19T18:10:00.000Z") }),
+    ]);
+  });
+
+  it("maps `paseo usage --json` reports to the readings the Limits view shows", () => {
+    const readings = limitsFromUsageReports(
+      [
+        {
+          id: "claude:abc",
+          sourceId: "claude",
+          sourceLabel: "Claude",
+          account: { label: "me@example.com" },
+          fetchedAt: "2026-12-19T18:00:00.000Z",
+          report: {
+            status: "available",
+            planLabel: "Max",
+            windows: [{ id: "5h", label: "5h", usedPct: 20 }],
+            balances: [],
+            details: [{ label: "Extra", value: "$5" }],
+          },
+        },
+        {
+          id: "antigravity:def",
+          sourceId: "antigravity",
+          sourceLabel: "Antigravity",
+          account: {},
+          fetchedAt: "2026-12-19T18:00:00.000Z",
+          report: { status: "unavailable", problem: { message: "Not signed in" } },
+        },
+        { id: "codex:x", sourceId: "codex", sourceLabel: "Codex", account: {}, report: { status: "not_fetched" } },
+        "garbage",
+      ],
+    );
+    expect(readings).toEqual([
+      {
+        id: "claude:abc",
+        providerId: "claude",
+        displayName: "Claude (me@example.com)",
+        status: "available",
+        planLabel: "Max",
+        sourceLabel: "Claude",
+        fetchedAt: "2026-12-19T18:00:00.000Z",
+        windows: [{ id: "5h", label: "5h", usedPct: 20 }],
+        balances: [],
+        details: [{ label: "Extra", value: "$5" }],
+        error: null,
+      },
+      {
+        id: "antigravity:def",
+        providerId: "antigravity",
+        displayName: "Antigravity",
+        status: "unavailable",
+        planLabel: null,
+        sourceLabel: "Antigravity",
+        fetchedAt: "2026-12-19T18:00:00.000Z",
+        windows: [],
+        balances: [],
+        details: [],
+        error: "Not signed in",
+      },
+    ]);
   });
 });

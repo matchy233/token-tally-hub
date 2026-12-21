@@ -14,6 +14,7 @@ import {
   QuotaSnapshotSource,
   QuotaWindowSeries,
   TokenTotals,
+  UsageAgent,
   UsageBucket,
   UsageProject,
   UsageProvider,
@@ -37,6 +38,7 @@ export {
   QuotaSnapshotSource,
   QuotaWindowSeries,
   TokenTotals,
+  UsageAgent,
   UsageBucket,
   UsageProject,
   UsageProvider,
@@ -45,6 +47,7 @@ export {
   UsageSummaryInput,
 };
 export type UsageProject = z.infer<typeof UsageProject>;
+export type UsageAgent = z.infer<typeof UsageAgent>;
 
 /** UTC hourly bucket key, e.g. `2026-12-19T14`. */
 export const UtcHourBucket = z.string().regex(/^\d{4}-\d{2}-\d{2}T\d{2}$/, "Expected UTC hour bucket YYYY-MM-DDTHH");
@@ -94,6 +97,17 @@ export const MachineSourceMetadataSchema = z.object({
 });
 export type MachineSourceMetadata = z.infer<typeof MachineSourceMetadataSchema>;
 
+const UNREADABLE_PATHS_RE = /path\(s\) could not be read/i;
+
+// Sync: paseo-token-tally/server/usage/tally.ts:141-162 reports status="ok" with an
+// unreadable-paths message when some transcript paths failed to read while others succeeded.
+export function hasIncompleteSource(
+  source: Pick<MachineSourceMetadata, "status" | "message">,
+): boolean {
+  if (source.status === "failed") return true;
+  return typeof source.message === "string" && UNREADABLE_PATHS_RE.test(source.message);
+}
+
 export const CreditRedemptionInputSchema = z.object({
   provider: UsageProvider,
   accountKey: OpaqueAccountKey,
@@ -111,6 +125,50 @@ export const UtcActivityBucketSchema = ActivityBucket.extend({
 });
 export type UtcActivityBucket = z.infer<typeof UtcActivityBucketSchema>;
 
+/** One session's UTC hours with counted records; `session` is a hash, never the raw id. */
+export const SessionHoursSchema = z.object({
+  provider: UsageProvider,
+  session: z.string().min(1).max(64),
+  hours: z.array(UtcHourBucket).min(1),
+  /** Null when the session counts toward its provider only, as in the plugin. */
+  attribution: z
+    .object({
+      project: z.string().max(512).nullable(),
+      agent: z.string().max(128).nullable(),
+      inherited: z.boolean(),
+    })
+    .nullable(),
+});
+export type SessionHours = z.infer<typeof SessionHoursSchema>;
+
+/** A Paseo agent's name and place; its session counts come from `sessionHours`. */
+export const UploadedAgentSchema = UsageAgent.omit({ sessions: true, childSessions: true });
+export type UploadedAgent = z.infer<typeof UploadedAgentSchema>;
+
+const LooseRecord = z.record(z.string(), z.unknown());
+
+/** One account's limits as the machine's Paseo reports them (`paseo usage`). */
+export const LimitsReadingSchema = z.object({
+  id: z.string().min(1).max(256),
+  providerId: z.string().min(1).max(64),
+  displayName: z.string().max(256),
+  status: z.string().min(1).max(32),
+  planLabel: z.string().max(128).nullable(),
+  sourceLabel: z.string().max(128).nullable(),
+  fetchedAt: z.string().datetime({ offset: true }).nullable(),
+  windows: z.array(LooseRecord).max(64),
+  balances: z.array(LooseRecord).max(64),
+  details: z.array(LooseRecord).max(64),
+  error: z.string().max(2000).nullable(),
+});
+export type LimitsReading = z.infer<typeof LimitsReadingSchema>;
+
+export const LimitsPayloadSchema = z.object({
+  providers: z.array(LimitsReadingSchema),
+  now: z.string().datetime({ offset: true }),
+});
+export type LimitsPayload = z.infer<typeof LimitsPayloadSchema>;
+
 export const IngestPayloadSchema = z.object({
   schemaVersion: z.literal(1),
   machineId: MachineIdSchema,
@@ -127,6 +185,11 @@ export const IngestPayloadSchema = z.object({
   usageBuckets: z.array(UtcUsageBucketSchema),
   activityBuckets: z.array(UtcActivityBucketSchema).default([]),
   projects: z.record(z.string(), UsageProject).optional(),
+  /** Absent from older agents; then session counts come from `sources` and `projects`. */
+  sessionHours: z.array(SessionHoursSchema).optional(),
+  agents: z.record(z.string(), UploadedAgentSchema).optional(),
+  /** Absent when the agent could not read limits; the Hub keeps the last reading. */
+  limits: z.array(LimitsReadingSchema).max(256).optional(),
   sources: z.array(MachineSourceMetadataSchema).default([]),
   quotaSnapshots: z.array(QuotaSnapshotInput).default([]),
   creditRedemptions: z.array(CreditRedemptionInputSchema).default([]),
@@ -203,7 +266,7 @@ export const MachinesPayloadSchema = z.object({
 export type MachinesPayload = z.infer<typeof MachinesPayloadSchema>;
 
 /** The Usage screen's summary request for one machine. */
-export const MachineUsageQuerySchema = UsageSummaryInput.omit({ refresh: true }).extend({
+export const MachineUsageQuerySchema = UsageSummaryInput.omit({ refresh: true, sessionPresence: true }).extend({
   machineId: MachineIdSchema,
 });
 export type MachineUsageQuery = z.infer<typeof MachineUsageQuerySchema>;

@@ -172,6 +172,116 @@ describe("Hub HTTP server for the Usage screen", () => {
       store.close();
     }
   });
+
+  it("counts each session once per window the screen asks for and names the agents", async () => {
+    const store = new HubStore({ dbPath: ":memory:" });
+    const config = { ...loadHubConfig({}, process.cwd()), port: 0 };
+    const server = createHubHttpServer({ store, config, now: () => Date.parse("2026-12-19T20:00:00.000Z") });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("Expected TCP address");
+    try {
+      const client = createHubClient({ baseUrl: `http://127.0.0.1:${address.port}` });
+      const base = makeIngest();
+      await client.ingest({
+        ...base,
+        sources: base.sources.map((s) => ({ ...s, sessions: 7 })),
+        projects: { "git:x": { name: "x", root: null, remote: null, sessions: 99 } },
+        agents: {
+          "ag-1": {
+            title: "Fix the widget",
+            provider: "claude",
+            project: "git:x",
+            workspace: null,
+            parentId: null,
+            archived: false,
+          },
+        },
+        sessionHours: [
+          {
+            provider: "claude",
+            session: "a",
+            hours: ["2026-12-19T13", "2026-12-19T17"],
+            attribution: { project: "git:x", agent: "ag-1", inherited: false },
+          },
+          {
+            provider: "claude",
+            session: "b",
+            hours: ["2026-12-19T17"],
+            attribution: { project: "git:x", agent: null, inherited: false },
+          },
+          { provider: "claude", session: "c", hours: ["2026-12-19T02"], attribution: null },
+        ],
+      });
+
+      const window = (since: string, until: string) =>
+        client.getUsageSummary({ machineId: "pc-1", since, until, resolution: "hour", timeZone: "UTC" });
+
+      const late = await window("2026-12-19T05:00:00.000Z", "2026-12-20T05:00:00.000Z");
+      expect(late.sources.find((s) => s.provider === "claude")?.sessions).toBe(2);
+      expect(late.projects?.["git:x"]?.sessions).toBe(2);
+      expect(late.agents?.["ag-1"]).toMatchObject({ title: "Fix the widget", sessions: 1, childSessions: 0 });
+      expect(late.outsideSessions).toBe(1);
+
+      const early = await window("2026-12-19T00:00:00.000Z", "2026-12-19T14:00:00.000Z");
+      expect(early.sources.find((s) => s.provider === "claude")?.sessions).toBe(2);
+      expect(early.projects?.["git:x"]?.sessions).toBe(1);
+      expect(early.outsideSessions).toBe(0);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      store.close();
+    }
+  });
+
+  it("serves the newest limits reading of each account across machines", async () => {
+    const store = new HubStore({ dbPath: ":memory:" });
+    const config = { ...loadHubConfig({}, process.cwd()), port: 0 };
+    const server = createHubHttpServer({ store, config, now: () => Date.parse("2026-12-19T20:00:00.000Z") });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("Expected TCP address");
+    const reading = (id: string, fetchedAt: string, usedPct: number) => ({
+      id,
+      providerId: "claude",
+      displayName: "Claude (me)",
+      status: "available",
+      planLabel: "Max",
+      sourceLabel: "Claude",
+      fetchedAt,
+      windows: [{ id: "5h", label: "5h", usedPct, remainingPct: 100 - usedPct, resetsAt: null }],
+      balances: [],
+      details: [],
+      error: null,
+    });
+    try {
+      const client = createHubClient({ baseUrl: `http://127.0.0.1:${address.port}` });
+      expect((await client.getLimits()).providers).toEqual([]);
+      await client.ingest(
+        makeIngest({
+          limits: [
+            reading("claude:acct", "2026-12-19T19:00:00.000Z", 10),
+            reading("codex:acct", "2026-12-19T19:00:00.000Z", 5),
+          ],
+        }),
+      );
+      await client.ingest(
+        makeIngest({
+          machineId: "mini",
+          machineName: "Mini",
+          limits: [reading("claude:acct", "2026-12-19T19:30:00.000Z", 40)],
+        }),
+      );
+
+      const limits = await client.getLimits();
+      expect(limits.providers.map((p) => [p.id, p.windows[0]?.["usedPct"]])).toEqual([
+        ["claude:acct", 40],
+        ["codex:acct", 5],
+      ]);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      store.close();
+    }
+  });
 });
 
 describe("HubStore correctness (P1-1..P1-4, P2-1)", () => {
@@ -451,6 +561,79 @@ describe("HubStore correctness (P1-1..P1-4, P2-1)", () => {
     const pruned = store.prune(nowMs);
     expect(pruned.usageDeleted).toBe(1);
     expect(pruned.activityDeleted).toBe(1);
+  });
+
+  it("preserves retained aggregates when a complete upload reports failed or unreadable sources", () => {
+    const store = openStore();
+    const nowMs = Date.parse("2026-12-19T20:00:00.000Z");
+
+    store.ingest(
+      makeIngest({
+        seq: 1,
+        usageBuckets: [{ ...makeIngest().usageBuckets[0]!, costUsd: 5.0, records: 10 }],
+        activityBuckets: [{ ...makeIngest().activityBuckets[0]!, calls: 12 }],
+        sessionHours: [{ provider: "claude", session: "s-1", hours: ["2026-12-19T17"], attribution: null }],
+      }),
+      nowMs,
+    );
+
+    // Partial scan (status="ok" with unreadable-path warning) must not reduce retained aggregates.
+    store.ingest(
+      makeIngest({
+        seq: 2,
+        usageBuckets: [{ ...makeIngest().usageBuckets[0]!, costUsd: 1.0, records: 2 }],
+        activityBuckets: [{ ...makeIngest().activityBuckets[0]!, calls: 2 }],
+        sessionHours: [],
+        sources: [
+          {
+            provider: "claude",
+            sourceId: "store-a",
+            status: "ok",
+            sessions: 0,
+            scannedFiles: 1,
+            message: "2 path(s) could not be read; usage may be incomplete.",
+          },
+        ],
+      }),
+      nowMs + 60_000,
+    );
+
+    // Failed scan must also preserve existing buckets and session hours while updating source status.
+    store.ingest(
+      makeIngest({
+        seq: 3,
+        usageBuckets: [],
+        activityBuckets: [],
+        sessionHours: [],
+        sources: [
+          {
+            provider: "claude",
+            sourceId: "store-a",
+            status: "failed",
+            sessions: 0,
+            scannedFiles: 0,
+            message: "Permission denied",
+          },
+        ],
+      }),
+      nowMs + 120_000,
+    );
+
+    const summary = store.queryMachineUsage(
+      {
+        machineId: "pc-1",
+        since: "2026-12-19T00:00:00.000Z",
+        until: "2026-12-20T00:00:00.000Z",
+        resolution: "hour",
+        timeZone: "UTC",
+      },
+      nowMs + 120_000,
+    );
+    expect(summary?.buckets[0]?.costUsd).toBeCloseTo(5.0, 6);
+    expect(summary?.buckets[0]?.records).toBe(10);
+    expect(summary?.activityBuckets?.[0]?.calls).toBe(12);
+    expect(summary?.sources[0]?.status).toBe("failed");
+    expect(summary?.sources[0]?.sessions).toBe(1);
   });
 });
 

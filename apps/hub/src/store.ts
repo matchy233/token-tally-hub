@@ -3,12 +3,15 @@ import * as NodePath from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { QuotaHistoryStore } from "paseo-token-tally/quota";
 import {
+  hasIncompleteSource,
   parseUtcHourBucketMs,
   type ActivityBucket,
   type ActivityKind,
   type DashboardPayload,
   type IngestPayload,
   type IngestResponse,
+  type LimitsPayload,
+  type LimitsReading,
   type LeaseResponse,
   type MachineSummary,
   type MachineUsageQuery,
@@ -18,6 +21,7 @@ import {
   type ProviderSource,
   type QuotaHistoryInput,
   type QuotaHistoryOutput,
+  type UsageAgent,
   type UsageBucket,
   type UsageProject,
   type UsageProvider,
@@ -103,6 +107,13 @@ interface RawProjectRow {
   root: string | null;
   remote: string | null;
   sessions: number;
+}
+
+interface WindowSessions {
+  readonly byProvider: ReadonlyMap<string, number>;
+  readonly byProject: ReadonlyMap<string, number>;
+  readonly byAgent: ReadonlyMap<string, { readonly sessions: number; readonly childSessions: number }>;
+  readonly outside: number;
 }
 
 function emptyPeriodTotals(): WidgetPeriodTotals {
@@ -248,6 +259,41 @@ export class HubStore {
       CREATE INDEX IF NOT EXISTS idx_activity_buckets_time
         ON activity_buckets (bucket_ms, provider);
 
+      CREATE TABLE IF NOT EXISTS session_hours (
+        machine_id TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        bucket_ms INTEGER NOT NULL,
+        session TEXT NOT NULL,
+        attributed INTEGER NOT NULL,
+        project TEXT,
+        agent TEXT,
+        inherited INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (machine_id, provider, bucket_ms, session)
+      );
+      CREATE INDEX IF NOT EXISTS idx_session_hours_range
+        ON session_hours (machine_id, bucket_ms);
+
+      CREATE TABLE IF NOT EXISTS machine_agents (
+        machine_id TEXT NOT NULL,
+        agent_id TEXT NOT NULL,
+        title TEXT,
+        provider TEXT NOT NULL,
+        project TEXT,
+        workspace TEXT,
+        parent_id TEXT,
+        archived INTEGER NOT NULL DEFAULT 0,
+        updated_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (machine_id, agent_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS machine_limits (
+        machine_id TEXT NOT NULL,
+        reading_id TEXT NOT NULL,
+        fetched_at_ms INTEGER NOT NULL,
+        reading_json TEXT NOT NULL,
+        PRIMARY KEY (machine_id, reading_id)
+      );
+
       CREATE TABLE IF NOT EXISTS poll_leases (
         provider TEXT NOT NULL,
         account_key TEXT NOT NULL,
@@ -330,9 +376,16 @@ export class HubStore {
         );
 
         const providerSet = new Set<UsageProvider>(payload.providers);
+        const incompleteProviders = new Set<UsageProvider>();
+        for (const source of payload.sources) {
+          if (hasIncompleteSource(source)) incompleteProviders.add(source.provider);
+        }
+        const writableProviders = new Set<UsageProvider>(
+          [...providerSet].filter((provider) => !incompleteProviders.has(provider)),
+        );
 
         for (const provider of providerSet) {
-          if (payload.coverage.complete) {
+          if (payload.coverage.complete && writableProviders.has(provider)) {
             deleteUsage.run(payload.machineId, provider, sinceMs, untilMs);
             deleteActivity.run(payload.machineId, provider, sinceMs, untilMs);
           }
@@ -367,7 +420,7 @@ export class HubStore {
         `);
 
         for (const b of payload.usageBuckets) {
-          if (!providerSet.has(b.provider)) continue;
+          if (!writableProviders.has(b.provider)) continue;
           const bucketMs = parseUtcHourBucketMs(b.bucket);
           if (bucketMs < sinceMs || bucketMs >= untilMs) continue;
           upsertUsage.run(
@@ -409,7 +462,7 @@ export class HubStore {
         `);
 
         for (const a of payload.activityBuckets) {
-          if (!providerSet.has(a.provider)) continue;
+          if (!writableProviders.has(a.provider)) continue;
           const bucketMs = parseUtcHourBucketMs(a.bucket);
           if (bucketMs < sinceMs || bucketMs >= untilMs) continue;
           upsertActivity.run(
@@ -483,6 +536,12 @@ export class HubStore {
             );
           }
         }
+
+        if (payload.sessionHours && payload.coverage.complete) {
+          this.replaceSessionHours(payload, writableProviders, sinceMs, untilMs);
+        }
+        if (payload.agents) this.upsertAgents(payload.machineId, payload.agents, nowMs);
+        if (payload.limits) this.replaceLimits(payload.machineId, payload.limits, nowMs);
 
         this.db.exec("COMMIT");
       }
@@ -573,8 +632,174 @@ export class HubStore {
   }
 
   /** Prunes expired buckets, stale leases, and old quota history (P2-1). */
+  private replaceSessionHours(
+    payload: IngestPayload,
+    providers: ReadonlySet<UsageProvider>,
+    sinceMs: number,
+    untilMs: number,
+  ): void {
+    const clear = this.db.prepare(
+      `DELETE FROM session_hours WHERE machine_id = ? AND provider = ? AND bucket_ms >= ? AND bucket_ms < ?`,
+    );
+    for (const provider of providers) clear.run(payload.machineId, provider, sinceMs, untilMs);
+    const insert = this.db.prepare(`
+      INSERT OR REPLACE INTO session_hours (
+        machine_id, provider, bucket_ms, session, attributed, project, agent, inherited
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    for (const entry of payload.sessionHours ?? []) {
+      if (!providers.has(entry.provider)) continue;
+      const { attribution } = entry;
+      for (const hour of entry.hours) {
+        const bucketMs = parseUtcHourBucketMs(hour);
+        if (bucketMs < sinceMs || bucketMs >= untilMs) continue;
+        insert.run(
+          payload.machineId,
+          entry.provider,
+          bucketMs,
+          entry.session,
+          attribution ? 1 : 0,
+          attribution?.project ?? null,
+          attribution?.agent ?? null,
+          attribution?.inherited ? 1 : 0,
+        );
+      }
+    }
+  }
+
+  private upsertAgents(machineId: string, agents: NonNullable<IngestPayload["agents"]>, nowMs: number): void {
+    const upsert = this.db.prepare(`
+      INSERT INTO machine_agents (
+        machine_id, agent_id, title, provider, project, workspace, parent_id, archived, updated_at_ms
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(machine_id, agent_id) DO UPDATE SET
+        title = excluded.title,
+        provider = excluded.provider,
+        project = excluded.project,
+        workspace = excluded.workspace,
+        parent_id = excluded.parent_id,
+        archived = excluded.archived,
+        updated_at_ms = excluded.updated_at_ms
+    `);
+    for (const [id, agent] of Object.entries(agents)) {
+      upsert.run(
+        machineId,
+        id,
+        agent.title,
+        agent.provider,
+        agent.project,
+        agent.workspace,
+        agent.parentId,
+        agent.archived ? 1 : 0,
+        nowMs,
+      );
+    }
+  }
+
+  /** A machine's reading replaces its previous one, so an account it no longer reports drops out. */
+  private replaceLimits(machineId: string, readings: readonly LimitsReading[], nowMs: number): void {
+    this.db.prepare(`DELETE FROM machine_limits WHERE machine_id = ?`).run(machineId);
+    const insert = this.db.prepare(`
+      INSERT OR REPLACE INTO machine_limits (machine_id, reading_id, fetched_at_ms, reading_json)
+      VALUES (?, ?, ?, ?)
+    `);
+    for (const reading of readings) {
+      const fetchedMs = reading.fetchedAt ? Date.parse(reading.fetchedAt) : nowMs;
+      insert.run(machineId, reading.id, fetchedMs, JSON.stringify(reading));
+    }
+  }
+
+  /** Each account once, from the machine whose reading is newest. */
+  queryLimits(nowMs: number = Date.now()): LimitsPayload {
+    const rows = this.db
+      .prepare(`SELECT reading_id, fetched_at_ms, reading_json FROM machine_limits ORDER BY fetched_at_ms DESC`)
+      .all() as unknown as Array<{ reading_id: string; fetched_at_ms: number; reading_json: string }>;
+    const newest = new Map<string, LimitsReading>();
+    for (const row of rows) {
+      if (!newest.has(row.reading_id)) newest.set(row.reading_id, JSON.parse(row.reading_json) as LimitsReading);
+    }
+    return {
+      providers: [...newest.values()].sort((a, b) => a.id.localeCompare(b.id)),
+      now: new Date(nowMs).toISOString(),
+    };
+  }
+
+  /** Null for a machine whose agent never sent session hours; its counts stay as last reported. */
+  private windowSessions(machineId: string, sinceMs: number, untilMs: number): WindowSessions | null {
+    const sent = this.db.prepare(`SELECT 1 FROM session_hours WHERE machine_id = ? LIMIT 1`).get(machineId);
+    if (!sent) return null;
+    const range = `machine_id = ? AND bucket_ms >= ? AND bucket_ms < ?`;
+    const args = [machineId, sinceMs, untilMs] as const;
+    const counts = (sql: string) =>
+      new Map(
+        (this.db.prepare(sql).all(...args) as unknown as Array<{ key: string; n: number }>).map((r) => [
+          r.key,
+          Number(r.n),
+        ]),
+      );
+    const agentRows = this.db
+      .prepare(
+        `SELECT agent AS key, COUNT(DISTINCT session) AS n,
+                COUNT(DISTINCT CASE WHEN inherited = 1 THEN session END) AS children
+         FROM session_hours WHERE ${range} AND agent IS NOT NULL GROUP BY agent`,
+      )
+      .all(...args) as unknown as Array<{ key: string; n: number; children: number }>;
+    const outside = this.db
+      .prepare(
+        `SELECT COUNT(DISTINCT session) AS n FROM session_hours
+         WHERE ${range} AND attributed = 1 AND agent IS NULL`,
+      )
+      .get(...args) as { n: number };
+    return {
+      byProvider: counts(
+        `SELECT provider AS key, COUNT(DISTINCT session) AS n FROM session_hours WHERE ${range} GROUP BY provider`,
+      ),
+      byProject: counts(
+        `SELECT project AS key, COUNT(DISTINCT session) AS n FROM session_hours
+         WHERE ${range} AND project IS NOT NULL GROUP BY project`,
+      ),
+      byAgent: new Map(
+        agentRows.map((r) => [r.key, { sessions: Number(r.n), childSessions: Number(r.children) }]),
+      ),
+      outside: Number(outside.n),
+    };
+  }
+
+  private loadAgents(machineId: string, ids: ReadonlySet<string>): Map<string, Omit<UsageAgent, "sessions" | "childSessions">> {
+    const rows = this.db
+      .prepare(
+        `SELECT agent_id, title, provider, project, workspace, parent_id, archived
+         FROM machine_agents WHERE machine_id = ?`,
+      )
+      .all(machineId) as unknown as Array<{
+      agent_id: string;
+      title: string | null;
+      provider: string;
+      project: string | null;
+      workspace: string | null;
+      parent_id: string | null;
+      archived: number;
+    }>;
+    return new Map(
+      rows
+        .filter((r) => ids.has(r.agent_id))
+        .map((r) => [
+          r.agent_id,
+          {
+            title: r.title,
+            provider: r.provider,
+            project: r.project,
+            workspace: r.workspace,
+            parentId: r.parent_id,
+            archived: Number(r.archived) === 1,
+          },
+        ]),
+    );
+  }
+
   prune(nowMs: number = Date.now()): { readonly usageDeleted: number; readonly activityDeleted: number } {
     const cutoffMs = nowMs - this.retentionDays * DAY_MS;
+    this.db.prepare(`DELETE FROM session_hours WHERE bucket_ms < ?`).run(cutoffMs);
     const u = this.db.prepare(`DELETE FROM usage_buckets WHERE bucket_ms < ?`).run(cutoffMs);
     const a = this.db.prepare(`DELETE FROM activity_buckets WHERE bucket_ms < ?`).run(cutoffMs);
     this.db.prepare(`DELETE FROM poll_leases WHERE expires_at_ms < ?`).run(nowMs - HOUR_MS);
@@ -914,8 +1139,9 @@ export class HubStore {
     for (const p of this.loadProjects(query.machineId)) {
       projects[p.project_key] = { name: p.name, root: p.root, remote: p.remote, sessions: Number(p.sessions) };
     }
-    return this.buildUsageSummary(
-      this.loadUsageRows(sinceMs, untilMs, query.machineId),
+    const usageRows = this.loadUsageRows(sinceMs, untilMs, query.machineId);
+    const summary = this.buildUsageSummary(
+      usageRows,
       this.loadActivityRows(sinceMs, untilMs, query.machineId),
       this.loadSources(query.machineId),
       projects,
@@ -923,6 +1149,22 @@ export class HubStore {
       query.resolution,
       nowMs,
     );
+    const sessions = this.windowSessions(query.machineId, sinceMs, untilMs);
+    if (sessions === null) return summary;
+    const agentIds = new Set([...usageRows.map((r) => r.agent).filter(Boolean), ...sessions.byAgent.keys()]);
+    const agents: Record<string, UsageAgent> = {};
+    for (const [id, agent] of this.loadAgents(query.machineId, agentIds)) {
+      agents[id] = { ...agent, sessions: 0, childSessions: 0, ...sessions.byAgent.get(id) };
+    }
+    return {
+      ...summary,
+      sources: summary.sources.map((s) => ({ ...s, sessions: sessions.byProvider.get(s.provider) ?? 0 })),
+      projects: Object.fromEntries(
+        Object.entries(summary.projects ?? {}).map(([key, p]) => [key, { ...p, sessions: sessions.byProject.get(key) ?? 0 }]),
+      ),
+      agents,
+      outsideSessions: sessions.outside,
+    };
   }
 
   queryDashboard(query: ParsedDashboardQuery, nowMs: number = Date.now()): DashboardPayload {

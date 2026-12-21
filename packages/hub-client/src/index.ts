@@ -3,6 +3,8 @@ import {
   HealthResponseSchema,
   IngestResponseSchema,
   LeaseResponseSchema,
+  LimitsPayloadSchema,
+  type LimitsPayload,
   MachinesPayloadSchema,
   QuotaHistoryOutput,
   UsageSummary,
@@ -65,6 +67,7 @@ export interface HubClient {
   acquireLease(req: LeaseRequest): Promise<LeaseResponse>;
   getDashboard(query?: Partial<DashboardQuery>): Promise<DashboardPayload>;
   getMachines(): Promise<MachinesPayload>;
+  getLimits(): Promise<LimitsPayload>;
   getUsageSummary(query: MachineUsageQuery): Promise<UsageSummary>;
   getQuotaHistory(query?: Partial<QuotaHistoryInput>): Promise<QuotaHistoryOutput>;
   getWidget(query?: Partial<WidgetQuery>): Promise<WidgetPayload>;
@@ -230,6 +233,9 @@ export function createHubClient(options: HubClientOptions): HubClient {
     },
     getMachines() {
       return request("GET", "/api/v1/machines", MachinesPayloadSchema);
+    },
+    getLimits() {
+      return request("GET", "/api/v1/limits", LimitsPayloadSchema);
     },
     getUsageSummary(query) {
       const qs = buildSearchParams({

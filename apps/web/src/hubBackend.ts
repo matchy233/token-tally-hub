@@ -1,10 +1,15 @@
 import type { HubClient } from "@token-tally/hub-client";
-import type { MachinesPayload, QuotaWindowSeries } from "@token-tally/protocol";
-import {
-  type LimitsReading,
-  PROVIDER_LABELS,
-  type SettingsTransport,
-  type UsageBackend,
+import type {
+  LimitsReading as HubLimitsReading,
+  MachinesPayload,
+  QuotaWindowSeries,
+  UsageProvider,
+} from "@token-tally/protocol";
+import { knownProvider } from "paseo-token-tally/contracts";
+import type {
+  LimitsReading,
+  SettingsTransport,
+  UsageBackend,
 } from "paseo-token-tally/ui";
 
 const READ_ONLY =
@@ -13,6 +18,18 @@ const READ_ONLY =
 const readOnly = (): Promise<never> => Promise.reject(new Error(READ_ONLY));
 
 const READ_ONLY_SETTINGS: SettingsTransport = { read: readOnly, write: readOnly, reset: readOnly };
+
+// Sync: paseo-token-tally/client/aggregate.ts PROVIDER_LABELS (kept here so hubBackend stays runtime-free of react-native).
+const PROVIDER_LABELS: Record<UsageProvider, string> = {
+  codex: "Codex",
+  claude: "Claude Code",
+  grok: "Grok Build",
+  cursor: "Cursor",
+  opencode: "OpenCode",
+  antigravity: "Antigravity",
+  pi: "Pi",
+  muse: "Muse Code",
+};
 
 function retentionSettings(retentionDays: number): SettingsTransport {
   return {
@@ -62,6 +79,56 @@ export function limitsFromQuotaHistory(series: readonly QuotaWindowSeries[], now
   return { providers, now: nowMs };
 }
 
+type ProviderUsage = LimitsReading["providers"][number];
+
+/** The agent built this reading from Paseo's own report, so its windows have the screen's shape. */
+function providerUsageOf(reading: HubLimitsReading): ProviderUsage {
+  return {
+    providerId: reading.providerId,
+    displayName: reading.displayName,
+    status: reading.status as ProviderUsage["status"],
+    planLabel: reading.planLabel,
+    sourceLabel: reading.sourceLabel,
+    fetchedAt: reading.fetchedAt,
+    windows: reading.windows as unknown as ProviderUsage["windows"],
+    balances: reading.balances as unknown as NonNullable<ProviderUsage["balances"]>,
+    details: reading.details as unknown as NonNullable<ProviderUsage["details"]>,
+    error: reading.error,
+  };
+}
+
+function liveAccountKeys(readings: readonly HubLimitsReading[]): ReadonlySet<string> {
+  const keys = new Set<string>();
+  for (const reading of readings) {
+    const provider = knownProvider(reading.providerId);
+    if (provider === null) continue;
+    const trimmed = reading.displayName.trim().toLowerCase();
+    if (trimmed) keys.add(`${provider}\0${trimmed}`);
+    const paren = /\(([^()]*)\)\s*$/.exec(reading.displayName)?.[1]?.trim().toLowerCase();
+    if (paren) keys.add(`${provider}\0${paren}`);
+  }
+  return keys;
+}
+
+/** Merges live account readings with history-only accounts from agents that do not upload live limits. */
+export function mergeLimitsReadings(
+  live: readonly HubLimitsReading[],
+  historySeries: readonly QuotaWindowSeries[],
+  nowMs: number,
+): LimitsReading {
+  const covered = liveAccountKeys(live);
+  const uncoveredSeries = historySeries.filter((entry) => {
+    const byKey = `${entry.provider}\0${entry.accountKey.trim().toLowerCase()}`;
+    const byLabel = `${entry.provider}\0${entry.accountLabel.trim().toLowerCase()}`;
+    return !covered.has(byKey) && !covered.has(byLabel);
+  });
+  const fallback = limitsFromQuotaHistory(uncoveredSeries, nowMs);
+  return {
+    providers: [...live.map(providerUsageOf), ...fallback.providers],
+    now: nowMs,
+  };
+}
+
 /** The Usage screen's data, read from the Hub instead of Paseo's plugin RPCs. */
 export function hubUsageBackend(client: HubClient, listed: MachinesPayload): UsageBackend {
   return {
@@ -79,7 +146,14 @@ export function hubUsageBackend(client: HubClient, listed: MachinesPayload): Usa
         resolution: input.resolution,
         timeZone: input.timeZone,
       }),
-    readLimits: async () => limitsFromQuotaHistory((await client.getQuotaHistory({ days: 7 })).series, Date.now()),
+    readLimits: async () => {
+      const [read, history] = await Promise.all([
+        client.getLimits(),
+        client.getQuotaHistory({ days: 7 }).catch(() => null),
+      ]);
+      const nowMs = read.providers.length > 0 ? Date.parse(read.now) : Date.now();
+      return mergeLimitsReadings(read.providers, history?.series ?? [], nowMs);
+    },
     listResetCredits: async () => ({ accounts: [], errors: [] }),
     redeemResetCredit: readOnly,
     listClaudeLogins: async () => ({ accounts: [] }),

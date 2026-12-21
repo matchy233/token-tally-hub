@@ -1,19 +1,23 @@
 import * as NodeChildProcess from "node:child_process";
+import { createHash } from "node:crypto";
 import * as NodeFS from "node:fs/promises";
 import * as NodeOS from "node:os";
 import {
+  agentDirectoryFile,
   claudeHomes,
   claudeLogins,
   claudeUsageReader,
   codexDirectories,
   connectCodexRpc,
   createUsageService,
+  pluginDataDir,
   readClaudeLimits,
   readCodexQuotaSnapshot,
   scanCodexRolloutRateLimits,
   type OpenCodexRpc,
   type UsageService,
 } from "paseo-token-tally/core";
+import { usageReportToQuotaSnapshots } from "paseo-token-tally/contracts";
 import { claudeLimitsToSnapshots } from "paseo-token-tally/quota";
 import { HubClientError, type HubClient } from "@token-tally/hub-client";
 import {
@@ -21,7 +25,10 @@ import {
   type CreditRedemptionInput,
   type IngestPayload,
   type IngestResponse,
+  type LimitsReading,
   type MachineSourceMetadata,
+  type SessionHours,
+  type UploadedAgent,
   type QuotaSnapshotInput,
   type UsageProvider,
   type UtcActivityBucket,
@@ -33,6 +40,7 @@ import {
   resolveCodexIdentity,
   resolveCursorAccountId,
 } from "./identity.js";
+import { limitsFromUsageReports, readUsageReportsViaPaseoCli } from "./limits.js";
 import type { AgentStateStore } from "./state.js";
 import packageJson from "../package.json" with { type: "json" };
 
@@ -75,6 +83,15 @@ export interface AgentCollectorConfig {
   /** Optional injection hooks for testing. */
   readonly usageService?: UsageService;
   readonly openCodexRpc?: OpenCodexRpc;
+  /** Reads this machine's account usage reports; `paseo usage --json` when absent. */
+  readonly readUsageReports?: () => Promise<readonly unknown[] | null>;
+}
+
+const UTC_HOUR = /^\d{4}-\d{2}-\d{2}T\d{2}$/;
+
+/** The Hub only needs to tell sessions apart, so it never receives raw session ids. */
+function sessionKey(provider: string, sessionId: string): string {
+  return createHash("sha256").update(`${provider}\u0000${sessionId}`).digest("hex").slice(0, 32);
 }
 
 function defaultOpenCodexRpc(): Promise<Awaited<ReturnType<typeof connectCodexRpc>>> {
@@ -149,6 +166,7 @@ export class AgentCollector {
   private readonly now: () => number;
   private readonly logger: Pick<Console, "log" | "warn" | "error">;
   private readonly openCodexRpc: OpenCodexRpc;
+  private readonly readUsageReports: () => Promise<readonly unknown[] | null>;
   private readonly backoff = new BackoffTracker();
 
   constructor(config: AgentCollectorConfig) {
@@ -166,6 +184,7 @@ export class AgentCollector {
     this.now = config.now ?? (() => Date.now());
     this.logger = config.logger ?? console;
     this.openCodexRpc = config.openCodexRpc ?? defaultOpenCodexRpc;
+    this.readUsageReports = config.readUsageReports ?? (() => readUsageReportsViaPaseoCli(this.environment));
 
     this.usageService =
       config.usageService ??
@@ -177,6 +196,7 @@ export class AgentCollector {
         // P1-5: Block Cursor remote calls unless explicitly enabled.
         fetchApi: this.enableCursorRemote ? undefined : createDisabledFetchApi(),
         now: this.now,
+        agentDirectoryFile: agentDirectoryFile(pluginDataDir(this.environment, this.home)),
       });
   }
 
@@ -220,6 +240,7 @@ export class AgentCollector {
       until: untilUtc,
       resolution: "hour",
       timeZone: "UTC",
+      sessionPresence: true,
     });
 
     const reportedProviders: UsageProvider[] = this.enableCursorRemote
@@ -236,6 +257,18 @@ export class AgentCollector {
       (a): a is UtcActivityBucket =>
         allowedProviderSet.has(a.provider) && /^\d{4}-\d{2}-\d{2}T\d{2}$/.test(a.bucket),
     );
+
+    const sessionHours: SessionHours[] = (summary.sessionPresence ?? []).flatMap((s) => {
+      const hours = s.buckets.filter((bucket) => UTC_HOUR.test(bucket));
+      if (!allowedProviderSet.has(s.provider) || hours.length === 0) return [];
+      return [{ provider: s.provider, session: sessionKey(s.provider, s.sessionId), hours, attribution: s.attribution }];
+    });
+    const agents: Record<string, UploadedAgent> = {};
+    for (const [id, { sessions: _sessions, childSessions: _children, ...agent }] of Object.entries(summary.agents ?? {})) {
+      agents[id] = agent;
+    }
+    const usageReports = await this.readUsageReports().catch(() => null);
+    const limits: LimitsReading[] | null = usageReports ? limitsFromUsageReports(usageReports) : null;
 
     const cursorAccountId = this.enableCursorRemote
       ? await resolveCursorAccountId(this.environment, this.home)
@@ -255,7 +288,10 @@ export class AgentCollector {
       }));
 
     // Collect quota snapshots (passive Codex rollout + optional lease-coordinated live polling).
-    const quotaSnapshots: QuotaSnapshotInput[] = [];
+    // Sync: the plugin records every pushed usage report this way (shared/contracts/quotaSnapshots.ts).
+    const quotaSnapshots: QuotaSnapshotInput[] = (usageReports ?? []).flatMap((report) =>
+      usageReportToQuotaSnapshots(report),
+    );
     const creditRedemptions: CreditRedemptionInput[] = [];
 
     const codexDirs = codexDirectories(this.environment, this.home);
@@ -315,6 +351,9 @@ export class AgentCollector {
       usageBuckets,
       activityBuckets,
       ...(summary.projects ? { projects: summary.projects } : {}),
+      ...(summary.sessionPresence ? { sessionHours } : {}),
+      ...(summary.agents ? { agents } : {}),
+      ...(limits ? { limits } : {}),
       sources,
       quotaSnapshots,
       creditRedemptions,

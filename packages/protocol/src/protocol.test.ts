@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import {
   floorToUtcHourMs,
   formatUtcHourBucket,
+  hasIncompleteSource,
   IngestPayloadSchema,
   LeaseRequestSchema,
   parseUtcHourBucketMs,
@@ -84,5 +85,23 @@ describe("protocol schemas", () => {
     const bucket = formatUtcHourBucket(floored);
     expect(bucket).toBe("2026-12-19T14");
     expect(parseUtcHourBucketMs(bucket)).toBe(Date.UTC(2026, 11, 19, 14, 0, 0));
+  });
+
+  it("identifies failed and unreadable-path sources as incomplete", () => {
+    expect(hasIncompleteSource({ status: "failed", message: null })).toBe(true);
+    expect(
+      hasIncompleteSource({
+        status: "ok",
+        message: "2 path(s) could not be read; usage may be incomplete.",
+      }),
+    ).toBe(true);
+    expect(
+      hasIncompleteSource({
+        status: "ok",
+        message: "1 malformed or inconsistent usage record was skipped; usage may be incomplete.",
+      }),
+    ).toBe(false);
+    expect(hasIncompleteSource({ status: "ok", message: null })).toBe(false);
+    expect(hasIncompleteSource({ status: "missing", message: null })).toBe(false);
   });
 });

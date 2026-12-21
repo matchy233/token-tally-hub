@@ -232,6 +232,7 @@ export function createHubHttpServer(options: CreateHubServerOptions): NodeHttp.S
         method === "GET" &&
         (pathname === "/api/v1/dashboard" ||
           pathname === "/api/v1/machines" ||
+          pathname === "/api/v1/limits" ||
           pathname === "/api/v1/usage-summary" ||
           pathname === "/api/v1/quota" ||
           pathname === "/api/v1/widget");
@@ -264,6 +265,11 @@ export function createHubHttpServer(options: CreateHubServerOptions): NodeHttp.S
 
         if (pathname === "/api/v1/machines") {
           sendJson(res, 200, { machines: store.listMachines(now()), retentionDays: store.retentionDays });
+          return;
+        }
+
+        if (pathname === "/api/v1/limits") {
+          sendJson(res, 200, store.queryLimits(now()));
           return;
         }
 
