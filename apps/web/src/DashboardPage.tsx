@@ -33,7 +33,7 @@ import {
 } from "paseo-token-tally/ui";
 import { Icon, Modal } from "./shims/paseoUi.js";
 import type { PluginTheme } from "./shims/paseoCore.js";
-import type { ThemePreference } from "./theme.js";
+import { CANVAS_DEEP, type ThemePreference } from "./theme.js";
 import { resolveEffectiveHubUrl, type WebSettings } from "./settings.js";
 
 type DashboardTab = "cost" | "tokens" | "limits";
@@ -282,7 +282,13 @@ export function DashboardPage({
   const totalMachines = data?.machines.length ?? 0;
 
   return (
-    <div style={{ minHeight: "100vh", background: theme.colors.surface0, color: theme.colors.foreground }}>
+    <div
+      style={{
+        minHeight: "100vh",
+        background: `linear-gradient(to bottom right, ${theme.colors.surface0}, ${CANVAS_DEEP[theme.mode]})`,
+        color: theme.colors.foreground,
+      }}
+    >
       {/* Top sticky header */}
       <header
         style={{

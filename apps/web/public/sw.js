@@ -1,4 +1,5 @@
-const CACHE_NAME = "token-tally-shell-v1";
+// Bump when anything under /icons/ changes: icons are served cache-first under fixed URLs.
+const CACHE_NAME = "token-tally-shell-v2";
 const SHELL_URLS = ["/", "/widget", "/manifest.webmanifest", "/icons/icon.svg"];
 
 self.addEventListener("install", (event) => {

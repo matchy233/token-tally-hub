@@ -43,7 +43,9 @@ export const LIGHT_THEME: PluginTheme = {
   },
 };
 
-const BROWSER_CHROME = { dark: "#cba6f7", light: "#a67df2" } as const;
+export const CANVAS_DEEP = { dark: "#151120", light: "#edeaf4" } as const;
+
+const BROWSER_CHROME ={ dark: "#cba6f7", light: "#a67df2" } as const;
 
 export function resolveTheme(pref: ThemePreference): PluginTheme {
   if (pref === "dark") return DARK_THEME;
