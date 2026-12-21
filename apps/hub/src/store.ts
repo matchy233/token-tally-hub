@@ -209,7 +209,10 @@ function coalesceIngestActivityBuckets(
   }
   return [...merged.values()].map(({ row, durationCountSum, hasExplicitDurationCount }) => ({
     ...row,
-    durationCount: hasExplicitDurationCount ? durationCountSum : null,
+    durationCount:
+      hasExplicitDurationCount || (row.durationMs > 0 && durationCountSum !== row.calls)
+        ? durationCountSum
+        : null,
   }));
 }
 

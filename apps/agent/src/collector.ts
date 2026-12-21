@@ -152,6 +152,34 @@ async function defaultFetchJson(url: string): Promise<unknown> {
   }
 }
 
+function sanitizeProjects(
+  projects: NonNullable<IngestPayload["projects"]>,
+): NonNullable<IngestPayload["projects"]> {
+  const merged: Record<
+    string,
+    { name: string; root: string | null; remote: string | null; sessions?: number }
+  > = {};
+  for (const [key, project] of Object.entries(projects)) {
+    const cleanKey = sanitizeProjectKey(key);
+    const cleanRemote = sanitizeRemoteUrl(project.remote);
+    const prev = merged[cleanKey];
+    if (!prev) {
+      merged[cleanKey] = {
+        ...project,
+        remote: cleanRemote,
+      };
+    } else {
+      prev.name = prev.name || project.name;
+      prev.root = prev.root ?? project.root;
+      prev.remote = prev.remote ?? cleanRemote;
+      if (prev.sessions !== undefined || project.sessions !== undefined) {
+        prev.sessions = (prev.sessions ?? 0) + (project.sessions ?? 0);
+      }
+    }
+  }
+  return merged;
+}
+
 function buildHourChunks(
   sinceMs: number,
   untilMs: number,
@@ -492,16 +520,7 @@ export class AgentCollector {
       providers: reportedProviders,
       usageBuckets,
       activityBuckets,
-      ...(summary.projects
-        ? {
-            projects: Object.fromEntries(
-              Object.entries(summary.projects).map(([key, project]) => [
-                sanitizeProjectKey(key),
-                { ...project, remote: sanitizeRemoteUrl(project.remote) },
-              ]),
-            ),
-          }
-        : {}),
+      ...(summary.projects ? { projects: sanitizeProjects(summary.projects) } : {}),
       ...(summary.sessionPresence ? { sessionHours } : {}),
       ...(summary.agents ? { agents } : {}),
       ...(limits ? { limits } : {}),

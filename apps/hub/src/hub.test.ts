@@ -1376,6 +1376,57 @@ describe("Hub HTTP server split-token auth & end-to-end client", () => {
         remote: "https://github.com/acme/demo.git",
         sessions: 5,
       });
+
+      // Coalescing two legacy activity rows (4 timed + 5 untimed, both missing durationCount)
+      // must persist explicit durationCount=4 instead of null (which would count all 9 as timed).
+      store.ingest(
+        makeIngest({
+          seq: 2,
+          usageBuckets: [],
+          activityBuckets: [
+            {
+              bucket: "2026-12-19T17",
+              provider: "claude",
+              kind: "tool",
+              name: "bash",
+              project: dirtyKey,
+              agent: "agt-1",
+              calls: 4,
+              errors: 0,
+              durationMs: 400,
+            },
+            {
+              bucket: "2026-12-19T17",
+              provider: "claude",
+              kind: "tool",
+              name: "bash",
+              project: cleanKey,
+              agent: "agt-1",
+              calls: 5,
+              errors: 1,
+            },
+          ],
+        }),
+        nowMs + 1000,
+      );
+      const legacyMerged = store.queryMachineUsage(
+        {
+          machineId: "pc-1",
+          since: "2026-12-19T00:00:00.000Z",
+          until: "2026-12-21T00:00:00.000Z",
+          resolution: "hour",
+          timeZone: "UTC",
+        },
+        nowMs + 1000,
+      );
+      expect(legacyMerged?.activityBuckets).toHaveLength(1);
+      expect(legacyMerged?.activityBuckets?.[0]).toMatchObject({
+        project: cleanKey,
+        calls: 9,
+        errors: 1,
+        durationMs: 400,
+        durationCount: 4,
+      });
     } finally {
       store.close();
     }

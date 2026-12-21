@@ -467,4 +467,76 @@ describe("Agent uploads for the Hub's Usage screen", () => {
     expect(sent).toHaveLength(1);
     expect(sent[0]?.coverage.complete).toBe(true);
   });
+
+  it("merges colliding dirty and clean project keys before uploading payload.projects", async () => {
+    const dataDir = makeTmpDir();
+    const sent: IngestPayload[] = [];
+    const hub = {
+      ingest: async (p: IngestPayload) => {
+        sent.push(p);
+        return {
+          accepted: true,
+          hubSchemaVersion: 2,
+          usageBucketsReplaced: 0,
+          activityBucketsReplaced: 0,
+          quotaSnapshotsInserted: 0,
+          creditRedemptionsInserted: 0,
+        };
+      },
+      acquireLease: async () => ({ granted: false, expiresAtMs: 0 }),
+    } as unknown as HubClient;
+
+    const dirtyKey = "git:git/examplepass%40github.com%3aacme/demo";
+    const cleanKey = "git:github.com/acme/demo";
+    const usageService = {
+      readSummary: async () => ({
+        generatedAt: "2026-12-19T18:15:30.000Z",
+        since: "2026-12-19T00:00:00.000Z",
+        until: "2026-12-19T19:00:00.000Z",
+        resolution: "hour",
+        timeZone: "UTC",
+        buckets: [],
+        activityBuckets: [],
+        sources: [{ provider: "claude", status: "ok", sessions: 5, scannedFiles: 2 }],
+        projects: {
+          [dirtyKey]: {
+            name: "demo",
+            root: null,
+            remote: "https://alice:secret@github.com/acme/demo.git",
+            sessions: 2,
+          },
+          [cleanKey]: {
+            name: "demo",
+            root: "/repo/demo",
+            remote: null,
+            sessions: 3,
+          },
+        },
+        pricingVersion: "2026-04-01",
+      }),
+      flush: async () => {},
+    } as unknown as UsageService;
+
+    const collector = new AgentCollector({
+      hubClient: hub,
+      stateStore: new AgentStateStore(dataDir, "test-pc"),
+      dataDir,
+      home: dataDir,
+      environment: {},
+      usageService,
+      readUsageReports: async () => null,
+      now: () => Date.parse("2026-12-19T18:15:30.000Z"),
+    });
+    await collector.collectOnce();
+
+    expect(sent).toHaveLength(1);
+    expect(sent[0]?.projects).toEqual({
+      [cleanKey]: {
+        name: "demo",
+        root: "/repo/demo",
+        remote: "https://github.com/acme/demo.git",
+        sessions: 5,
+      },
+    });
+  });
 });
