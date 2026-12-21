@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
 import { useEffect } from "react";
+import { createPortal } from "react-dom";
 import { ScrollView, TextInput as RNTextInput, type TextInputProps } from "react-native-web";
 import {
   AlertCircle,
@@ -197,11 +198,13 @@ function ModalBase({ open, onOpenChange, title, icon, children }: ModalProps) {
 
   if (!open) return null;
 
-  return (
+  const dialog = (
     <div
       role="dialog"
       aria-modal="true"
-      onClick={() => onOpenChange?.(false)}
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onOpenChange?.(false);
+      }}
       style={{
         position: "fixed",
         inset: 0,
@@ -211,16 +214,19 @@ function ModalBase({ open, onOpenChange, title, icon, children }: ModalProps) {
         display: "flex",
         alignItems: "center",
         justifyContent: "center",
-        padding: 16,
+        padding: "max(16px, env(safe-area-inset-top)) 16px max(16px, env(safe-area-inset-bottom))",
+        overscrollBehavior: "contain",
       }}
     >
       <div
         onClick={(e) => e.stopPropagation()}
         style={{
+          display: "flex",
+          flexDirection: "column",
           width: "100%",
           maxWidth: 560,
-          maxHeight: "85vh",
-          overflowY: "auto",
+          maxHeight: "85dvh",
+          overflow: "hidden",
           borderRadius: 16,
           border: "1px solid var(--tt-border)",
           backgroundColor: "color-mix(in srgb, var(--tt-surface-1) 92%, transparent)",
@@ -238,11 +244,12 @@ function ModalBase({ open, onOpenChange, title, icon, children }: ModalProps) {
               justifyContent: "space-between",
               gap: 10,
               marginBottom: 12,
+              flexShrink: 0,
             }}
           >
-            <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 600, fontSize: 16 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 600, fontSize: 16, minWidth: 0 }}>
               {icon}
-              <span>{title}</span>
+              <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{title}</span>
             </div>
             <button
               type="button"
@@ -253,19 +260,35 @@ function ModalBase({ open, onOpenChange, title, icon, children }: ModalProps) {
                 border: "none",
                 color: "var(--tt-fg-muted)",
                 cursor: "pointer",
+                minWidth: 32,
+                minHeight: 32,
                 padding: 4,
-                borderRadius: 6,
+                borderRadius: 8,
                 display: "inline-flex",
+                alignItems: "center",
+                justifyContent: "center",
+                flexShrink: 0,
               }}
             >
-              <X size={16} />
+              <X size={18} />
             </button>
           </div>
         ) : null}
-        {children}
+        <div
+          style={{
+            flex: 1,
+            minHeight: 0,
+            overflowY: "auto",
+            overscrollBehavior: "contain",
+          }}
+        >
+          {children}
+        </div>
       </div>
     </div>
   );
+
+  return typeof document !== "undefined" ? createPortal(dialog, document.body) : dialog;
 }
 
 function ModalContent({ children }: { readonly children?: ReactNode }) {
