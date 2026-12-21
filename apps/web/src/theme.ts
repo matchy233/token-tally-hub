@@ -7,13 +7,13 @@ export const DARK_THEME: PluginTheme = {
   mode: "dark",
   colors: {
     surface0: "#1d1929",
-    surface1: "#272139",
-    surface2: "#383443",
+    surface1: "#231e31",
+    surface2: "#2b253c",
     surface3: "#433765",
     foreground: "#fffaff",
-    foregroundMuted: "#beb8c9",
-    border: "#4d4366",
-    borderSubtle: "#383443",
+    foregroundMuted: "#a8a1b8",
+    border: "#302a42",
+    borderSubtle: "#272236",
     accent: "#cba6f7",
     accentForeground: "#1d1929",
     statusSuccess: "#35c264",
@@ -27,13 +27,13 @@ export const LIGHT_THEME: PluginTheme = {
   mode: "light",
   colors: {
     surface0: "#f8f7f9",
-    surface1: "#f0eff2",
-    surface2: "#edeaf4",
+    surface1: "#f2f0f5",
+    surface2: "#ebe7f2",
     surface3: "#e5e0f0",
     foreground: "#241523",
-    foregroundMuted: "#574c58",
-    border: "#d6d1de",
-    borderSubtle: "#e5e0f0",
+    foregroundMuted: "#6c636e",
+    border: "#e2dde9",
+    borderSubtle: "#ece8f2",
     accent: "#8739ef",
     accentForeground: "#fffaff",
     statusSuccess: "#299f51",
@@ -43,9 +43,7 @@ export const LIGHT_THEME: PluginTheme = {
   },
 };
 
-export const CANVAS_DEEP = { dark: "#151120", light: "#edeaf4" } as const;
-
-const BROWSER_CHROME ={ dark: "#cba6f7", light: "#a67df2" } as const;
+const BROWSER_CHROME = { dark: "#cba6f7", light: "#a67df2" } as const;
 
 export function resolveTheme(pref: ThemePreference): PluginTheme {
   if (pref === "dark") return DARK_THEME;
@@ -64,8 +62,10 @@ export function applyThemeCssVars(theme: PluginTheme, transparent = false): void
   root.style.setProperty("--tt-fg", theme.colors.foreground);
   root.style.setProperty("--tt-fg-muted", theme.colors.foregroundMuted);
   root.style.setProperty("--tt-border", theme.colors.border);
+  root.style.setProperty("--tt-border-subtle", theme.colors.borderSubtle);
   root.style.setProperty("--tt-accent", theme.colors.accent);
   root.style.setProperty("--tt-accent-fg", theme.colors.accentForeground);
+  root.style.setProperty("--tt-danger", theme.colors.statusDanger);
   root.style.colorScheme = theme.mode;
   root.dataset["theme"] = theme.mode;
 

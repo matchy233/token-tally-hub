@@ -75,6 +75,34 @@ function ConnectionForm({
   );
 }
 
+function LoadingScreen({ theme }: { readonly theme: PluginTheme }) {
+  const [visible, setVisible] = useState(false);
+  useEffect(() => {
+    const timer = window.setTimeout(() => setVisible(true), 150);
+    return () => window.clearTimeout(timer);
+  }, []);
+  if (!visible) return null;
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      style={{
+        minHeight: "60dvh",
+        display: "flex",
+        flexDirection: "column",
+        alignItems: "center",
+        justifyContent: "center",
+        gap: 10,
+        color: theme.colors.foregroundMuted,
+        fontSize: 13,
+      }}
+    >
+      <div className="tt-spinner" aria-hidden="true" />
+      <span>Loading usage…</span>
+    </div>
+  );
+}
+
 /** The plugin's Usage screen, fed from the Hub. */
 export function UsagePage({
   theme,
@@ -116,10 +144,10 @@ export function UsagePage({
       />
     );
   }
-  if (!backend) return null;
+  if (!backend) return <LoadingScreen theme={theme} />;
   return (
     <UsageBackendContext.Provider value={backend}>
-      <div style={{ height: "100dvh", display: "flex", flexDirection: "column" }}>
+      <div style={{ height: "100dvh", overflow: "hidden", display: "flex", flexDirection: "column" }}>
         <UsageScreen theme={theme} layout={layout} host={HOST} openScreen={() => {}} params={NO_PARAMS} />
       </div>
     </UsageBackendContext.Provider>

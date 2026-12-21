@@ -1,17 +1,19 @@
 :root {
   color-scheme: dark;
   --tt-surface-0: #1d1929;
-  --tt-surface-1: #272139;
-  --tt-surface-2: #383443;
+  --tt-surface-1: #231e31;
+  --tt-surface-2: #2b253c;
   --tt-fg: #fffaff;
-  --tt-fg-muted: #beb8c9;
-  --tt-border: #4d4366;
+  --tt-fg-muted: #a8a1b8;
+  --tt-border: #302a42;
+  --tt-border-subtle: #272236;
   --tt-accent: #cba6f7;
   --tt-accent-fg: #1d1929;
+  --tt-danger: #f7796d;
   --tt-selection: rgba(166, 125, 242, 0.38);
   --tt-target: rgba(166, 125, 242, 0.5);
   --tt-tap: rgba(166, 125, 242, 0.18);
-  --tt-scrollbar: #554b6e;
+  --tt-scrollbar: #3c3452;
   --tt-brand-tint: #433765;
   --tt-brand-fg: #e1d5ff;
   accent-color: var(--tt-accent);
@@ -25,7 +27,7 @@
   --tt-selection: rgba(166, 125, 242, 0.28);
   --tt-target: rgba(166, 125, 242, 0.42);
   --tt-tap: rgba(166, 125, 242, 0.14);
-  --tt-scrollbar: #c9c2d4;
+  --tt-scrollbar: #d0cad8;
   --tt-brand-tint: #e1d5ff;
   --tt-brand-fg: #581fb0;
 }
@@ -105,26 +107,6 @@ body.tt-transparent #root {
   background: var(--tt-accent);
 }
 
-.tt-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 4px 10px;
-  border-radius: 9999px;
-  border: 1px solid var(--tt-border);
-  background: var(--tt-surface-1);
-  color: var(--tt-fg-muted);
-  font-size: 12px;
-  cursor: pointer;
-  white-space: nowrap;
-}
-
-.tt-pill-active {
-  background: var(--tt-brand-tint);
-  color: var(--tt-brand-fg);
-  border-color: var(--tt-accent);
-}
-
 .tt-input {
   width: 100%;
   padding: 8px 10px;
@@ -141,13 +123,46 @@ body.tt-transparent #root {
   outline-offset: -1px;
 }
 
-.tt-code {
-  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
-  font-size: 12px;
-  background: var(--tt-surface-2);
+@keyframes tt-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.tt-spinner {
+  width: 20px;
+  height: 20px;
+  border-radius: 9999px;
+  border: 2px solid var(--tt-border);
+  border-top-color: var(--tt-fg-muted);
+  animation: tt-spin 700ms linear infinite;
+}
+
+.tt-toast-stack {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 1200;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-width: min(360px, calc(100vw - 32px));
+  pointer-events: none;
+}
+
+.tt-toast {
+  pointer-events: auto;
+  padding: 10px 14px;
+  border-radius: 10px;
   border: 1px solid var(--tt-border);
-  border-radius: 8px;
-  padding: 12px;
-  overflow-x: auto;
+  background: color-mix(in srgb, var(--tt-surface-2) 94%, transparent);
+  backdrop-filter: blur(14px);
   color: var(--tt-fg);
+  font-size: 13px;
+  line-height: 1.4;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
+}
+
+.tt-toast-error {
+  border-color: color-mix(in srgb, var(--tt-danger) 55%, var(--tt-border));
 }

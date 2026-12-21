@@ -221,9 +221,10 @@ function ModalBase({ open, onOpenChange, title, icon, children }: ModalProps) {
           maxWidth: 560,
           maxHeight: "85vh",
           overflowY: "auto",
-          borderRadius: 12,
+          borderRadius: 16,
           border: "1px solid var(--tt-border)",
-          backgroundColor: "var(--tt-surface-1)",
+          backgroundColor: "color-mix(in srgb, var(--tt-surface-1) 92%, transparent)",
+          backdropFilter: "blur(18px)",
           color: "var(--tt-fg)",
           padding: 20,
           boxShadow: "0 20px 50px rgba(0, 0, 0, 0.35)",
@@ -273,15 +274,55 @@ function ModalContent({ children }: { readonly children?: ReactNode }) {
 
 export const Modal = Object.assign(ModalBase, { Content: ModalContent });
 
+function formatToastText(args: readonly unknown[]): string {
+  const parts: string[] = [];
+  for (const arg of args) {
+    if (typeof arg === "string" && arg.trim()) {
+      parts.push(arg.trim());
+    } else if (arg && typeof arg === "object") {
+      const record = arg as Record<string, unknown>;
+      for (const key of ["title", "message", "description"] as const) {
+        if (typeof record[key] === "string" && record[key].trim()) {
+          parts.push(record[key].trim());
+        }
+      }
+    }
+  }
+  return parts.join(" — ");
+}
+
+function pushToast(level: "info" | "success" | "error", args: readonly unknown[]): void {
+  const text = formatToastText(args);
+  if (!text) return;
+  if (typeof document === "undefined") {
+    console.info(`[toast:${level}]`, text);
+    return;
+  }
+  let stack = document.getElementById("tt-toast-stack");
+  if (!stack) {
+    stack = document.createElement("div");
+    stack.id = "tt-toast-stack";
+    stack.className = "tt-toast-stack";
+    stack.setAttribute("role", "status");
+    stack.setAttribute("aria-live", "polite");
+    document.body.appendChild(stack);
+  }
+  const item = document.createElement("div");
+  item.className = level === "error" ? "tt-toast tt-toast-error" : "tt-toast";
+  item.textContent = text;
+  stack.appendChild(item);
+  window.setTimeout(() => {
+    item.remove();
+    if (stack && stack.childElementCount === 0) stack.remove();
+  }, 3500);
+}
+
 export function useToast() {
-  const emit = (level: string, ...args: unknown[]) => {
-    console.info(`[toast:${level}]`, ...args);
-  };
   return {
-    show: (...args: unknown[]) => emit("info", ...args),
-    info: (...args: unknown[]) => emit("info", ...args),
-    success: (...args: unknown[]) => emit("success", ...args),
-    error: (...args: unknown[]) => emit("error", ...args),
+    show: (...args: unknown[]) => pushToast("info", args),
+    info: (...args: unknown[]) => pushToast("info", args),
+    success: (...args: unknown[]) => pushToast("success", args),
+    error: (...args: unknown[]) => pushToast("error", args),
   };
 }
 
