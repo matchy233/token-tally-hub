@@ -290,7 +290,7 @@ export function DashboardPage({
           top: 0,
           zIndex: 50,
           borderBottom: `1px solid ${theme.colors.border}`,
-          background: theme.mode === "dark" ? "rgba(9, 9, 11, 0.86)" : "rgba(255, 255, 255, 0.88)",
+          background: theme.mode === "dark" ? "rgba(29, 25, 41, 0.86)" : "rgba(248, 247, 249, 0.88)",
           backdropFilter: "blur(12px)",
         }}
       >

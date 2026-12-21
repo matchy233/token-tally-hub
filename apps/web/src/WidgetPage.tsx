@@ -47,7 +47,7 @@ function MiniQuotaChart({
         padding: "10px 12px",
         borderRadius: 10,
         border: `1px solid ${theme.colors.border}`,
-        background: theme.mode === "dark" ? "rgba(17,17,20,0.75)" : "rgba(249,250,251,0.85)",
+        background: theme.mode === "dark" ? "rgba(39, 33, 57, 0.75)" : "rgba(240, 239, 242, 0.85)",
       }}
     >
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: 8 }}>
@@ -122,7 +122,7 @@ function MiniQuotaChart({
                     width: "100%",
                     height: `${heightPct}%`,
                     borderRadius: "2px 2px 0 0",
-                    background: "#2596ff",
+                    background: theme.colors.accent,
                   }}
                 />
               ) : null}
@@ -208,8 +208,8 @@ export function WidgetPage({
 
   const cardBg = transparent
     ? theme.mode === "dark"
-      ? "rgba(12, 12, 16, 0.72)"
-      : "rgba(255, 255, 255, 0.76)"
+      ? "rgba(29, 25, 41, 0.72)"
+      : "rgba(248, 247, 249, 0.76)"
     : theme.colors.surface0;
 
   return (
@@ -279,7 +279,7 @@ export function WidgetPage({
                     borderRadius: 10,
                     border: `1px solid ${theme.colors.border}`,
                     background:
-                      theme.mode === "dark" ? "rgba(17,17,20,0.75)" : "rgba(249,250,251,0.85)",
+                      theme.mode === "dark" ? "rgba(39, 33, 57, 0.75)" : "rgba(240, 239, 242, 0.85)",
                     display: "flex",
                     flexDirection: "column",
                     gap: 2,
@@ -321,7 +321,7 @@ export function WidgetPage({
                         height: `${pct}%`,
                         borderRadius: 2,
                         background:
-                          d.costUsd > 0 ? "#2596ff" : theme.colors.surface3,
+                          d.costUsd > 0 ? theme.colors.accent : theme.colors.surface3,
                         opacity: d.costUsd > 0 ? 0.9 : 0.45,
                       }}
                     />

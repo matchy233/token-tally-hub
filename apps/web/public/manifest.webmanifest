@@ -8,8 +8,8 @@
   "display": "standalone",
   "display_override": ["window-controls-overlay", "standalone", "minimal-ui"],
   "orientation": "any",
-  "background_color": "#09090b",
-  "theme_color": "#09090b",
+  "background_color": "#1d1929",
+  "theme_color": "#a67df2",
   "categories": ["developer", "productivity", "utilities"],
   "icons": [
     {

@@ -2,45 +2,48 @@ import type { PluginTheme } from "./shims/paseoCore.js";
 
 export type ThemePreference = "system" | "dark" | "light";
 
+// Sync: Matchy brand palette, shared with matchy.bio and styles.css.
 export const DARK_THEME: PluginTheme = {
   mode: "dark",
   colors: {
-    surface0: "#09090b",
-    surface1: "#111114",
-    surface2: "#1c1c21",
-    surface3: "#27272a",
-    foreground: "#fafafa",
-    foregroundMuted: "#a1a1aa",
-    border: "#27272a",
-    borderSubtle: "#1f1f23",
-    accent: "#2596ff",
-    accentForeground: "#ffffff",
-    statusSuccess: "#22c55e",
-    statusWarning: "#f59e0b",
-    statusDanger: "#ef4444",
-    statusInfo: "#38bdf8",
+    surface0: "#1d1929",
+    surface1: "#272139",
+    surface2: "#383443",
+    surface3: "#433765",
+    foreground: "#fffaff",
+    foregroundMuted: "#beb8c9",
+    border: "#4d4366",
+    borderSubtle: "#383443",
+    accent: "#cba6f7",
+    accentForeground: "#1d1929",
+    statusSuccess: "#35c264",
+    statusWarning: "#db932e",
+    statusDanger: "#f7796d",
+    statusInfo: "#5caaf6",
   },
 };
 
 export const LIGHT_THEME: PluginTheme = {
   mode: "light",
   colors: {
-    surface0: "#ffffff",
-    surface1: "#f9fafb",
-    surface2: "#f1f3f5",
-    surface3: "#e4e4e7",
-    foreground: "#09090b",
-    foregroundMuted: "#71717a",
-    border: "#e4e4e7",
-    borderSubtle: "#f1f1f4",
-    accent: "#2596ff",
-    accentForeground: "#ffffff",
-    statusSuccess: "#16a34a",
-    statusWarning: "#d97706",
-    statusDanger: "#dc2626",
-    statusInfo: "#0284c7",
+    surface0: "#f8f7f9",
+    surface1: "#f0eff2",
+    surface2: "#edeaf4",
+    surface3: "#e5e0f0",
+    foreground: "#241523",
+    foregroundMuted: "#574c58",
+    border: "#d6d1de",
+    borderSubtle: "#e5e0f0",
+    accent: "#8739ef",
+    accentForeground: "#fffaff",
+    statusSuccess: "#299f51",
+    statusWarning: "#b37824",
+    statusDanger: "#f12e2f",
+    statusInfo: "#268ae0",
   },
 };
+
+const BROWSER_CHROME = { dark: "#cba6f7", light: "#a67df2" } as const;
 
 export function resolveTheme(pref: ThemePreference): PluginTheme {
   if (pref === "dark") return DARK_THEME;
@@ -60,10 +63,12 @@ export function applyThemeCssVars(theme: PluginTheme, transparent = false): void
   root.style.setProperty("--tt-fg-muted", theme.colors.foregroundMuted);
   root.style.setProperty("--tt-border", theme.colors.border);
   root.style.setProperty("--tt-accent", theme.colors.accent);
+  root.style.setProperty("--tt-accent-fg", theme.colors.accentForeground);
+  root.style.colorScheme = theme.mode;
   root.dataset["theme"] = theme.mode;
 
   const meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
   if (meta) {
-    meta.content = theme.colors.surface0;
+    meta.content = BROWSER_CHROME[theme.mode];
   }
 }
