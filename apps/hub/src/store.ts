@@ -1219,7 +1219,7 @@ export class HubStore {
           ...(rowPriced !== undefined ? { pricedCachedInputTokens: rowPriced } : {}),
           ...(fastCost > 0 ? { fastCostUsd: fastCost } : {}),
           ...(ultrafastCost > 0 ? { ultrafastCostUsd: ultrafastCost } : {}),
-          ...(speedPremium > 0 ? { speedPremiumUsd: speedPremium } : {}),
+          ...(speedPremium !== 0 ? { speedPremiumUsd: speedPremium } : {}),
         });
       } else {
         // Sync: paseo-token-tally/client/aggregate.ts:105-119 — read prior cachedInputTokens before accumulating.
@@ -1243,7 +1243,14 @@ export class HubStore {
         existing.unpricedTokens = (existing.unpricedTokens ?? 0) + Number(r.unpriced_tokens);
         if (fastCost > 0) existing.fastCostUsd = (existing.fastCostUsd ?? 0) + fastCost;
         if (ultrafastCost > 0) existing.ultrafastCostUsd = (existing.ultrafastCostUsd ?? 0) + ultrafastCost;
-        if (speedPremium > 0) existing.speedPremiumUsd = (existing.speedPremiumUsd ?? 0) + speedPremium;
+        if (speedPremium !== 0) {
+          const nextPremium = (existing.speedPremiumUsd ?? 0) + speedPremium;
+          if (Math.abs(nextPremium) < 1e-12) {
+            delete existing.speedPremiumUsd;
+          } else {
+            existing.speedPremiumUsd = nextPremium;
+          }
+        }
       }
     }
     return [...usageMap.values()].sort((a, b) => a.bucket.localeCompare(b.bucket));
@@ -1280,13 +1287,18 @@ export class HubStore {
           ...(estOutput > 0 ? { estOutputTokens: estOutput } : {}),
         });
       } else {
-        existing.calls += Number(a.calls);
-        existing.errors += Number(a.errors);
-        if (Number(a.duration_ms) > 0) {
-          existing.durationMs = (existing.durationMs ?? 0) + Number(a.duration_ms);
+        const rowDurationMs = Number(a.duration_ms);
+        const rowCalls = Number(a.calls);
+        // Sync: paseo-token-tally/client/activity.ts:106 — legacy rows without durationCount fall back to calls when durationMs > 0.
+        if (existing.durationCount !== undefined || durationCount !== undefined) {
+          const priorCount = existing.durationCount ?? ((existing.durationMs ?? 0) > 0 ? existing.calls : 0);
+          const rowCount = durationCount ?? (rowDurationMs > 0 ? rowCalls : 0);
+          existing.durationCount = priorCount + rowCount;
         }
-        if (durationCount !== undefined) {
-          existing.durationCount = (existing.durationCount ?? 0) + durationCount;
+        existing.calls += rowCalls;
+        existing.errors += Number(a.errors);
+        if (rowDurationMs > 0) {
+          existing.durationMs = (existing.durationMs ?? 0) + rowDurationMs;
         }
         if (estInput > 0) existing.estInputTokens = (existing.estInputTokens ?? 0) + estInput;
         if (estOutput > 0) existing.estOutputTokens = (existing.estOutputTokens ?? 0) + estOutput;

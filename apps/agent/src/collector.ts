@@ -244,14 +244,15 @@ export class AgentCollector {
 
     const state = this.stateStore.get();
     const untilMs = ceilToUtcHourMs(nowMs);
-    const isInitialBackfill = !state.backfilledAt || options?.forceBackfillDays !== undefined;
+    const isFreshInstall = !state.backfilledAt;
 
-    if (isInitialBackfill) {
+    if (isFreshInstall || options?.forceBackfillDays !== undefined) {
       return this.runInitialBackfill(
         state.machineId,
         untilMs,
         nowMs,
         options?.forceBackfillDays ?? this.backfillDays,
+        isFreshInstall,
       );
     }
 
@@ -289,6 +290,7 @@ export class AgentCollector {
     untilMs: number,
     nowMs: number,
     windowDays: number,
+    recordSchemaVersion: boolean,
   ): Promise<CollectTickResult> {
     const chunks = buildHourChunks(
       untilMs - windowDays * DAY_MS,
@@ -322,9 +324,10 @@ export class AgentCollector {
     }
 
     if (allClean && lastResponse) {
+      // Only mark backfillVersion on a fresh install; forced refreshes stay separate from 180d upgrade completion.
       this.stateStore.markBackfilled(
         new Date(nowMs).toISOString(),
-        lastResponse.hubSchemaVersion ?? 1,
+        recordSchemaVersion ? (lastResponse.hubSchemaVersion ?? 1) : undefined,
       );
     }
 

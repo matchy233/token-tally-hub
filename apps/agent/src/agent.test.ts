@@ -430,7 +430,15 @@ describe("Agent uploads for the Hub's Usage screen", () => {
     expect(sent).toHaveLength(1);
     expect(stateStore.get().backfillVersion).toBeUndefined();
 
-    // 3. Clean source, but one historical chunk returns stale: true -> does NOT mark backfillVersion = 2.
+    // 3. Forced backfill (--backfill-days 30) on a legacy install MUST NOT mark backfillVersion = 2.
+    sent.length = 0;
+    sourceMessage = null;
+    await collector.collectOnce({ forceBackfillDays: 30 });
+    expect(sent).toHaveLength(1);
+    expect(sent[0]?.coverage.complete).toBe(true);
+    expect(stateStore.get().backfillVersion).toBeUndefined();
+
+    // 4. Clean source, but one historical chunk returns stale: true -> does NOT mark backfillVersion = 2.
     sent.length = 0;
     sourceMessage = null;
     returnStaleOnSeq = stateStore.get().lastSeq + 2;
@@ -438,7 +446,7 @@ describe("Agent uploads for the Hub's Usage screen", () => {
     expect(sent.length).toBeGreaterThan(1);
     expect(stateStore.get().backfillVersion).toBeUndefined();
 
-    // 4. Clean source + non-stale Hub v2 -> sends 48h complete tick + non-destructive 30d chunks oldest-to-newest, then marks v2.
+    // 5. Clean source + non-stale Hub v2 -> sends 48h complete tick + non-destructive 30d chunks oldest-to-newest, then marks v2.
     sent.length = 0;
     returnStaleOnSeq = null;
     await collector.collectOnce();
@@ -453,7 +461,7 @@ describe("Agent uploads for the Hub's Usage screen", () => {
     expect(historical[historical.length - 1]?.coverage.untilUtc).toBe(sent[0]?.coverage.sinceUtc);
     expect(stateStore.get().backfillVersion).toBe(2);
 
-    // 5. Subsequent tick stays on 48h lookback (1 ingest).
+    // 6. Subsequent tick stays on 48h lookback (1 ingest).
     sent.length = 0;
     await collector.collectOnce();
     expect(sent).toHaveLength(1);

@@ -742,6 +742,60 @@ describe("HubStore correctness (P1-1..P1-4, P2-1)", () => {
     });
   });
 
+  it("preserves negative and cancelling speedPremiumUsd and applies legacy durationCount fallback", () => {
+    const store = openStore();
+    const nowMs = Date.parse("2026-12-19T20:00:00.000Z");
+    const baseUsage = makeIngest().usageBuckets[0]!;
+
+    store.ingest(
+      makeIngest({
+        seq: 1,
+        usageBuckets: [
+          { ...baseUsage, bucket: "2026-12-19T10", model: "neg-only", speedPremiumUsd: -0.15 },
+          { ...baseUsage, bucket: "2026-12-19T10", model: "cancel", speedPremiumUsd: 0.25 },
+          { ...baseUsage, bucket: "2026-12-19T11", model: "cancel", speedPremiumUsd: -0.25 },
+          { ...baseUsage, bucket: "2026-12-19T10", model: "net-neg", speedPremiumUsd: 0.1 },
+          { ...baseUsage, bucket: "2026-12-19T11", model: "net-neg", speedPremiumUsd: -0.35 },
+        ],
+        activityBuckets: [
+          // Legacy row (durationCount omitted, durationMs > 0 -> fallback calls = 4) + new row (durationCount = 2)
+          { bucket: "2026-12-19T10", provider: "claude", kind: "tool", name: "mixed-a", calls: 4, errors: 0, durationMs: 400 },
+          { bucket: "2026-12-19T11", provider: "claude", kind: "tool", name: "mixed-a", calls: 3, errors: 0, durationMs: 600, durationCount: 2 },
+          // Reverse order: new first, legacy second
+          { bucket: "2026-12-19T10", provider: "claude", kind: "tool", name: "mixed-b", calls: 3, errors: 0, durationMs: 600, durationCount: 2 },
+          { bucket: "2026-12-19T11", provider: "claude", kind: "tool", name: "mixed-b", calls: 4, errors: 0, durationMs: 400 },
+          // Legacy row with durationMs = 0 contributes 0 to durationCount when merged with a timed row
+          { bucket: "2026-12-19T10", provider: "claude", kind: "tool", name: "untimed-legacy", calls: 5, errors: 0, durationMs: 0 },
+          { bucket: "2026-12-19T11", provider: "claude", kind: "tool", name: "untimed-legacy", calls: 2, errors: 0, durationMs: 200, durationCount: 1 },
+          // Legacy-only stays undefined
+          { bucket: "2026-12-19T10", provider: "claude", kind: "tool", name: "legacy-only", calls: 4, errors: 0, durationMs: 400 },
+        ],
+      }),
+      nowMs,
+    );
+
+    const daily = store.queryMachineUsage(
+      {
+        machineId: "pc-1",
+        since: "2026-12-19T00:00:00.000Z",
+        until: "2026-12-20T00:00:00.000Z",
+        resolution: "day",
+        timeZone: "UTC",
+      },
+      nowMs,
+    );
+    const byModel = new Map(daily?.buckets.map((b) => [b.model, b]));
+    expect(byModel.get("neg-only")?.speedPremiumUsd).toBeCloseTo(-0.15, 6);
+    expect(byModel.get("cancel")?.speedPremiumUsd).toBeUndefined();
+    expect(byModel.get("net-neg")?.speedPremiumUsd).toBeCloseTo(-0.25, 6);
+
+    const byAct = new Map(daily?.activityBuckets?.map((a) => [a.name, a]));
+    expect(byAct.get("mixed-a")).toMatchObject({ calls: 7, durationMs: 1000, durationCount: 6 });
+    expect(byAct.get("mixed-b")).toMatchObject({ calls: 7, durationMs: 1000, durationCount: 6 });
+    expect(byAct.get("untimed-legacy")).toMatchObject({ calls: 7, durationMs: 200, durationCount: 1 });
+    expect(byAct.get("legacy-only")?.durationCount).toBeUndefined();
+  });
+
   it("migrates a legacy SQLite schema without losing NULL priced_cached_input_tokens", () => {
     const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "tt-hub-migrate-"));
     const dbPath = NodePath.join(dir, "legacy.sqlite");
