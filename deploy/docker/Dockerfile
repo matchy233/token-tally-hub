@@ -1,28 +1,26 @@
 # The Hub runtime has no native addons (SQLite is node:sqlite), so the build runs once on the
 # build host and only the runtime stage is per target platform.
-FROM --platform=$BUILDPLATFORM node:24-slim AS builder
-
-ENV PNPM_HOME="/pnpm"
-ENV PATH="$PNPM_HOME:$PATH"
-RUN corepack enable && corepack prepare pnpm@12.30.1 --activate
+# Bun version: keep in sync with mise.toml.
+FROM --platform=$BUILDPLATFORM oven/bun:1.5.0-slim AS builder
 
 WORKDIR /app
-COPY pnpm-workspace.yaml package.json pnpm-lock.yaml tsconfig.base.json ./
+COPY package.json bun.lock tsconfig.base.json ./
 COPY packages/protocol/package.json packages/protocol/
 COPY packages/hub-client/package.json packages/hub-client/
 COPY apps/hub/package.json apps/hub/
+COPY apps/agent/package.json apps/agent/
 COPY apps/web/package.json apps/web/
 
-RUN pnpm install --frozen-lockfile
+RUN bun install --frozen-lockfile
 
 COPY packages ./packages
 COPY apps/hub ./apps/hub
 COPY apps/web ./apps/web
 
-RUN pnpm --filter @token-tally/protocol build \
-  && pnpm --filter @token-tally/hub-client build \
-  && pnpm --filter @token-tally/hub build \
-  && pnpm --filter @token-tally/web build
+RUN bun run --filter @token-tally/protocol build \
+  && bun run --filter @token-tally/hub-client build \
+  && bun run --filter @token-tally/hub build \
+  && bun run --filter @token-tally/web build
 
 FROM node:24-slim AS runtime
 

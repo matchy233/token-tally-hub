@@ -3,17 +3,14 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "packageManager": "pnpm@12.30.1",
-  "engines": {
-    "node": ">=24.0.0"
-  },
+  "workspaces": ["packages/*", "apps/*"],
   "scripts": {
-    "build": "pnpm --filter @token-tally/protocol build && pnpm --filter @token-tally/hub-client build && pnpm --filter @token-tally/hub build && pnpm --filter @token-tally/agent build && pnpm --filter @token-tally/web build",
-    "typecheck": "pnpm -r typecheck",
+    "build": "bun run --filter @token-tally/protocol build && bun run --filter @token-tally/hub-client build && bun run --filter @token-tally/hub build && bun run --filter @token-tally/agent build && bun run --filter @token-tally/web build",
+    "typecheck": "bun run --filter '*' typecheck",
     "test": "vitest run",
-    "dev:hub": "pnpm --filter @token-tally/hub dev",
-    "dev:agent": "pnpm --filter @token-tally/agent dev",
-    "dev:web": "pnpm --filter @token-tally/web dev"
+    "dev:hub": "bun run --filter @token-tally/hub dev",
+    "dev:agent": "bun run --filter @token-tally/agent dev",
+    "dev:web": "bun run --filter @token-tally/web dev"
   },
   "devDependencies": {
     "@types/node": "^24.19.4",

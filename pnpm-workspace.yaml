@@ -1,9 +1,0 @@
-packages:
-  - "packages/*"
-  - "apps/*"
-
-allowBuilds:
-  esbuild: true
-  "paseo-token-tally@https://codeload.github.com/matchy233/paseo-token-tally/tar.gz/76f4d7f0dbcf96f88cdbaba1f46e729ad12b7f63": true
-
-
