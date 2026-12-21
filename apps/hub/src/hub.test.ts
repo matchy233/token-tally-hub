@@ -767,8 +767,27 @@ describe("HubStore correctness (P1-1..P1-4, P2-1)", () => {
           // Legacy row with durationMs = 0 contributes 0 to durationCount when merged with a timed row
           { bucket: "2026-12-19T10", provider: "claude", kind: "tool", name: "untimed-legacy", calls: 5, errors: 0, durationMs: 0 },
           { bucket: "2026-12-19T11", provider: "claude", kind: "tool", name: "untimed-legacy", calls: 2, errors: 0, durationMs: 200, durationCount: 1 },
-          // Legacy-only stays undefined
+          // Legacy-only stays undefined when all legacy rows are uniformly timed
           { bucket: "2026-12-19T10", provider: "claude", kind: "tool", name: "legacy-only", calls: 4, errors: 0, durationMs: 400 },
+          // Two legacy rows (timed + untimed) preserve 4 timed calls instead of inflating to 9
+          { bucket: "2026-12-19T10", provider: "claude", kind: "tool", name: "legacy-mixed", calls: 4, errors: 0, durationMs: 400 },
+          { bucket: "2026-12-19T11", provider: "claude", kind: "tool", name: "legacy-mixed", calls: 5, errors: 0, durationMs: 0 },
+          // All 6 permutations of timed-legacy (4 calls, 400ms) + untimed-legacy (5 calls, 0ms) + modern (2 calls, 200ms, durationCount: 2) -> durationCount = 6
+          ...[
+            ["t-u-m", ["t", "u", "m"]],
+            ["t-m-u", ["t", "m", "u"]],
+            ["u-t-m", ["u", "t", "m"]],
+            ["u-m-t", ["u", "m", "t"]],
+            ["m-t-u", ["m", "t", "u"]],
+            ["m-u-t", ["m", "u", "t"]],
+          ].flatMap(([name, order]) =>
+            (order as string[]).map((kind, idx) => {
+              const bucket = `2026-12-19T${String(10 + idx).padStart(2, "0")}`;
+              if (kind === "t") return { bucket, provider: "claude" as const, kind: "tool" as const, name: `tri-${name}`, calls: 4, errors: 0, durationMs: 400 };
+              if (kind === "u") return { bucket, provider: "claude" as const, kind: "tool" as const, name: `tri-${name}`, calls: 5, errors: 0, durationMs: 0 };
+              return { bucket, provider: "claude" as const, kind: "tool" as const, name: `tri-${name}`, calls: 2, errors: 0, durationMs: 200, durationCount: 2 };
+            }),
+          ),
         ],
       }),
       nowMs,
@@ -794,6 +813,10 @@ describe("HubStore correctness (P1-1..P1-4, P2-1)", () => {
     expect(byAct.get("mixed-b")).toMatchObject({ calls: 7, durationMs: 1000, durationCount: 6 });
     expect(byAct.get("untimed-legacy")).toMatchObject({ calls: 7, durationMs: 200, durationCount: 1 });
     expect(byAct.get("legacy-only")?.durationCount).toBeUndefined();
+    expect(byAct.get("legacy-mixed")).toMatchObject({ calls: 9, durationMs: 400, durationCount: 4 });
+    for (const perm of ["t-u-m", "t-m-u", "u-t-m", "u-m-t", "m-t-u", "m-u-t"]) {
+      expect(byAct.get(`tri-${perm}`)).toMatchObject({ calls: 11, durationMs: 600, durationCount: 6 });
+    }
   });
 
   it("migrates a legacy SQLite schema without losing NULL priced_cached_input_tokens", () => {

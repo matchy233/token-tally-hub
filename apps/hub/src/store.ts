@@ -1261,50 +1261,61 @@ export class HubStore {
     timeZone: string,
     resolution: UsageResolution,
   ): ActivityBucket[] {
-    const activityMap = new Map<string, ActivityBucket>();
+    interface ActivityEntry {
+      bucket: ActivityBucket;
+      durationCountSum: number;
+      hasExplicitDurationCount: boolean;
+    }
+    const activityMap = new Map<string, ActivityEntry>();
     for (const a of activityRows) {
       const localBucket = formatBucketInTimeZone(Number(a.bucket_ms), timeZone, resolution);
       const key = `${localBucket}\0${a.provider}\0${a.project}\0${a.agent}\0${a.kind}\0${a.namespace}\0${a.name}`;
-      const existing = activityMap.get(key);
-      const durationCount =
+      const rowCalls = Number(a.calls);
+      const rowErrors = Number(a.errors);
+      const rowDurationMs = Number(a.duration_ms);
+      const explicitDurationCount =
         a.duration_count === null || a.duration_count === undefined ? undefined : Number(a.duration_count);
+      // Sync: paseo-token-tally/client/activity.ts:106 — legacy rows without durationCount fall back to calls when durationMs > 0.
+      const rowDurationCount = explicitDurationCount ?? (rowDurationMs > 0 ? rowCalls : 0);
       const estInput = Number(a.est_input_tokens);
       const estOutput = Number(a.est_output_tokens);
-      if (!existing) {
+      const entry = activityMap.get(key);
+      if (!entry) {
         activityMap.set(key, {
-          bucket: localBucket,
-          provider: a.provider,
-          ...(a.project ? { project: a.project } : {}),
-          ...(a.agent ? { agent: a.agent } : {}),
-          kind: a.kind,
-          ...(a.namespace ? { namespace: a.namespace } : {}),
-          name: a.name,
-          calls: Number(a.calls),
-          errors: Number(a.errors),
-          ...(Number(a.duration_ms) > 0 ? { durationMs: Number(a.duration_ms) } : {}),
-          ...(durationCount !== undefined ? { durationCount } : {}),
-          ...(estInput > 0 ? { estInputTokens: estInput } : {}),
-          ...(estOutput > 0 ? { estOutputTokens: estOutput } : {}),
+          bucket: {
+            bucket: localBucket,
+            provider: a.provider,
+            ...(a.project ? { project: a.project } : {}),
+            ...(a.agent ? { agent: a.agent } : {}),
+            kind: a.kind,
+            ...(a.namespace ? { namespace: a.namespace } : {}),
+            name: a.name,
+            calls: rowCalls,
+            errors: rowErrors,
+            ...(rowDurationMs > 0 ? { durationMs: rowDurationMs } : {}),
+            ...(estInput > 0 ? { estInputTokens: estInput } : {}),
+            ...(estOutput > 0 ? { estOutputTokens: estOutput } : {}),
+          },
+          durationCountSum: rowDurationCount,
+          hasExplicitDurationCount: explicitDurationCount !== undefined,
         });
       } else {
-        const rowDurationMs = Number(a.duration_ms);
-        const rowCalls = Number(a.calls);
-        // Sync: paseo-token-tally/client/activity.ts:106 — legacy rows without durationCount fall back to calls when durationMs > 0.
-        if (existing.durationCount !== undefined || durationCount !== undefined) {
-          const priorCount = existing.durationCount ?? ((existing.durationMs ?? 0) > 0 ? existing.calls : 0);
-          const rowCount = durationCount ?? (rowDurationMs > 0 ? rowCalls : 0);
-          existing.durationCount = priorCount + rowCount;
-        }
-        existing.calls += rowCalls;
-        existing.errors += Number(a.errors);
-        if (rowDurationMs > 0) {
-          existing.durationMs = (existing.durationMs ?? 0) + rowDurationMs;
-        }
-        if (estInput > 0) existing.estInputTokens = (existing.estInputTokens ?? 0) + estInput;
-        if (estOutput > 0) existing.estOutputTokens = (existing.estOutputTokens ?? 0) + estOutput;
+        entry.bucket.calls += rowCalls;
+        entry.bucket.errors += rowErrors;
+        if (rowDurationMs > 0) entry.bucket.durationMs = (entry.bucket.durationMs ?? 0) + rowDurationMs;
+        if (estInput > 0) entry.bucket.estInputTokens = (entry.bucket.estInputTokens ?? 0) + estInput;
+        if (estOutput > 0) entry.bucket.estOutputTokens = (entry.bucket.estOutputTokens ?? 0) + estOutput;
+        entry.durationCountSum += rowDurationCount;
+        if (explicitDurationCount !== undefined) entry.hasExplicitDurationCount = true;
       }
     }
-    return [...activityMap.values()].sort((a, b) => a.bucket.localeCompare(b.bucket));
+    return [...activityMap.values()]
+      .map(({ bucket, durationCountSum, hasExplicitDurationCount }) =>
+        hasExplicitDurationCount || ((bucket.durationMs ?? 0) > 0 && durationCountSum !== bucket.calls)
+          ? { ...bucket, durationCount: durationCountSum }
+          : bucket,
+      )
+      .sort((a, b) => a.bucket.localeCompare(b.bucket));
   }
 
   private aggregateSources(sources: readonly RawSourceRow[]): ProviderSource[] {
