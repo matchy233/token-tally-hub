@@ -1174,15 +1174,11 @@ export class HubStore {
       .all(...params) as unknown as RawActivityRow[];
   }
 
-  private buildUsageSummary(
+  private aggregateUsageBuckets(
     usageRows: readonly RawUsageRow[],
-    activityRows: readonly RawActivityRow[],
-    sources: readonly RawSourceRow[],
-    projects: Readonly<Record<string, UsageProject>>,
     timeZone: string,
     resolution: UsageResolution,
-    nowMs: number,
-  ): UsageSummary {
+  ): UsageBucket[] {
     const usageMap = new Map<string, UsageBucket>();
     for (const r of usageRows) {
       const localBucket = formatBucketInTimeZone(Number(r.bucket_ms), timeZone, resolution);
@@ -1250,7 +1246,14 @@ export class HubStore {
         if (speedPremium > 0) existing.speedPremiumUsd = (existing.speedPremiumUsd ?? 0) + speedPremium;
       }
     }
+    return [...usageMap.values()].sort((a, b) => a.bucket.localeCompare(b.bucket));
+  }
 
+  private aggregateActivityBuckets(
+    activityRows: readonly RawActivityRow[],
+    timeZone: string,
+    resolution: UsageResolution,
+  ): ActivityBucket[] {
     const activityMap = new Map<string, ActivityBucket>();
     for (const a of activityRows) {
       const localBucket = formatBucketInTimeZone(Number(a.bucket_ms), timeZone, resolution);
@@ -1289,7 +1292,10 @@ export class HubStore {
         if (estOutput > 0) existing.estOutputTokens = (existing.estOutputTokens ?? 0) + estOutput;
       }
     }
+    return [...activityMap.values()].sort((a, b) => a.bucket.localeCompare(b.bucket));
+  }
 
+  private aggregateSources(sources: readonly RawSourceRow[]): ProviderSource[] {
     const sourceByProvider = new Map<UsageProvider, ProviderSource>();
     for (const s of sources) {
       const prev = sourceByProvider.get(s.provider);
@@ -1308,9 +1314,20 @@ export class HubStore {
         if (s.status === "ok") prev.status = "ok";
       }
     }
+    return [...sourceByProvider.values()];
+  }
 
-    const buckets = [...usageMap.values()].sort((a, b) => a.bucket.localeCompare(b.bucket));
-    const activityBuckets = [...activityMap.values()].sort((a, b) => a.bucket.localeCompare(b.bucket));
+  private buildUsageSummary(
+    usageRows: readonly RawUsageRow[],
+    activityRows: readonly RawActivityRow[],
+    sources: readonly RawSourceRow[],
+    projects: Readonly<Record<string, UsageProject>>,
+    timeZone: string,
+    resolution: UsageResolution,
+    nowMs: number,
+  ): UsageSummary {
+    const buckets = this.aggregateUsageBuckets(usageRows, timeZone, resolution);
+    const activityBuckets = this.aggregateActivityBuckets(activityRows, timeZone, resolution);
 
     return {
       readAt: new Date(nowMs).toISOString(),
@@ -1319,7 +1336,7 @@ export class HubStore {
       buckets,
       activityBuckets,
       projects: { ...projects },
-      sources: [...sourceByProvider.values()],
+      sources: this.aggregateSources(sources),
       pricing: {
         status: "cached",
         fetchedAt: new Date(nowMs).toISOString(),

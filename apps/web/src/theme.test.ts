@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { DARK_THEME, LIGHT_THEME } from "./theme.js";
+import { DARK_THEME, LIGHT_THEME, resolveTheme } from "./theme.js";
 
 function relativeLuminance(hex: string): number {
   const match = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(hex);
@@ -62,5 +62,11 @@ describe("Web theme palette alignment and contrast", () => {
     expect(contrastRatio(c.foregroundMuted, c.surface1)).toBeGreaterThanOrEqual(4.5);
     expect(contrastRatio(c.accent, c.surface0)).toBeGreaterThanOrEqual(4.5);
     expect(contrastRatio(c.accentForeground, c.accent)).toBeGreaterThanOrEqual(4.5);
+  });
+
+  it("resolves explicit dark/light preferences and defaults system to dark without window", () => {
+    expect(resolveTheme("dark")).toBe(DARK_THEME);
+    expect(resolveTheme("light")).toBe(LIGHT_THEME);
+    expect(resolveTheme("system")).toBe(DARK_THEME);
   });
 });

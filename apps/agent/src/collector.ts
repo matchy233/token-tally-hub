@@ -247,52 +247,12 @@ export class AgentCollector {
     const isInitialBackfill = !state.backfilledAt || options?.forceBackfillDays !== undefined;
 
     if (isInitialBackfill) {
-      const windowDays = options?.forceBackfillDays ?? this.backfillDays;
-      const chunks = buildHourChunks(
-        untilMs - windowDays * DAY_MS,
+      return this.runInitialBackfill(
+        state.machineId,
         untilMs,
-        MAX_BACKFILL_CHUNK_DAYS * DAY_MS,
+        nowMs,
+        options?.forceBackfillDays ?? this.backfillDays,
       );
-      let allClean = true;
-      let lastResponse: IngestResponse | undefined;
-      let usageBucketCount = 0;
-      let activityBucketCount = 0;
-      let quotaSnapshotCount = 0;
-
-      for (let i = 0; i < chunks.length; i += 1) {
-        const chunk = chunks[i]!;
-        const isLast = i === chunks.length - 1;
-        const result = await this.collectAndSendSlice({
-          machineId: state.machineId,
-          sinceMs: chunk.sinceMs,
-          untilMs: chunk.untilMs,
-          nowMs,
-          complete: true,
-          includeRealtimeExtras: isLast,
-          passiveCodexDays: Math.min(windowDays, 30),
-        });
-        lastResponse = result.response;
-        usageBucketCount += result.usageBucketCount;
-        activityBucketCount += result.activityBucketCount;
-        quotaSnapshotCount += result.quotaSnapshotCount;
-        if (!result.response.accepted || result.response.stale || result.hasIncomplete) {
-          allClean = false;
-        }
-      }
-
-      if (allClean && lastResponse) {
-        this.stateStore.markBackfilled(
-          new Date(nowMs).toISOString(),
-          lastResponse.hubSchemaVersion ?? 1,
-        );
-      }
-
-      return {
-        ingestResponse: lastResponse,
-        usageBucketCount,
-        activityBucketCount,
-        quotaSnapshotCount,
-      };
     }
 
     const lookbackSinceMs = untilMs - this.lookbackHours * HOUR_MS;
@@ -313,35 +273,7 @@ export class AgentCollector {
       (normal.response.hubSchemaVersion ?? 1) >= BACKFILL_SCHEMA_VERSION;
 
     if (needsUpgrade && hubSupportsUpgrade && !normal.hasIncomplete) {
-      const targetDays = Math.max(this.backfillDays, this.upgradeBackfillDays);
-      const histSinceMs = untilMs - targetDays * DAY_MS;
-      const chunks = buildHourChunks(histSinceMs, lookbackSinceMs, MAX_BACKFILL_CHUNK_DAYS * DAY_MS);
-      let upgradeClean = true;
-
-      for (const chunk of chunks) {
-        const res = await this.collectAndSendSlice({
-          machineId: state.machineId,
-          sinceMs: chunk.sinceMs,
-          untilMs: chunk.untilMs,
-          nowMs,
-          complete: false,
-          includeRealtimeExtras: false,
-          passiveCodexDays: 0,
-        });
-        if (
-          !res.response.accepted ||
-          res.response.stale ||
-          (res.response.hubSchemaVersion ?? 1) < BACKFILL_SCHEMA_VERSION ||
-          res.hasIncomplete
-        ) {
-          upgradeClean = false;
-          break;
-        }
-      }
-
-      if (upgradeClean) {
-        this.stateStore.markBackfilled(new Date(nowMs).toISOString(), BACKFILL_SCHEMA_VERSION);
-      }
+      await this.runUpgradeBackfill(state.machineId, untilMs, lookbackSinceMs, nowMs);
     }
 
     return {
@@ -350,6 +282,88 @@ export class AgentCollector {
       activityBucketCount: normal.activityBucketCount,
       quotaSnapshotCount: normal.quotaSnapshotCount,
     };
+  }
+
+  private async runInitialBackfill(
+    machineId: string,
+    untilMs: number,
+    nowMs: number,
+    windowDays: number,
+  ): Promise<CollectTickResult> {
+    const chunks = buildHourChunks(
+      untilMs - windowDays * DAY_MS,
+      untilMs,
+      MAX_BACKFILL_CHUNK_DAYS * DAY_MS,
+    );
+    let allClean = true;
+    let lastResponse: IngestResponse | undefined;
+    let usageBucketCount = 0;
+    let activityBucketCount = 0;
+    let quotaSnapshotCount = 0;
+
+    for (let i = 0; i < chunks.length; i += 1) {
+      const chunk = chunks[i]!;
+      const result = await this.collectAndSendSlice({
+        machineId,
+        sinceMs: chunk.sinceMs,
+        untilMs: chunk.untilMs,
+        nowMs,
+        complete: true,
+        includeRealtimeExtras: i === chunks.length - 1,
+        passiveCodexDays: Math.min(windowDays, 30),
+      });
+      lastResponse = result.response;
+      usageBucketCount += result.usageBucketCount;
+      activityBucketCount += result.activityBucketCount;
+      quotaSnapshotCount += result.quotaSnapshotCount;
+      if (!result.response.accepted || result.response.stale || result.hasIncomplete) {
+        allClean = false;
+      }
+    }
+
+    if (allClean && lastResponse) {
+      this.stateStore.markBackfilled(
+        new Date(nowMs).toISOString(),
+        lastResponse.hubSchemaVersion ?? 1,
+      );
+    }
+
+    return {
+      ingestResponse: lastResponse,
+      usageBucketCount,
+      activityBucketCount,
+      quotaSnapshotCount,
+    };
+  }
+
+  private async runUpgradeBackfill(
+    machineId: string,
+    untilMs: number,
+    lookbackSinceMs: number,
+    nowMs: number,
+  ): Promise<void> {
+    const targetDays = Math.max(this.backfillDays, this.upgradeBackfillDays);
+    const histSinceMs = untilMs - targetDays * DAY_MS;
+    const chunks = buildHourChunks(histSinceMs, lookbackSinceMs, MAX_BACKFILL_CHUNK_DAYS * DAY_MS);
+
+    for (const chunk of chunks) {
+      const res = await this.collectAndSendSlice({
+        machineId,
+        sinceMs: chunk.sinceMs,
+        untilMs: chunk.untilMs,
+        nowMs,
+        complete: false,
+        includeRealtimeExtras: false,
+        passiveCodexDays: 0,
+      });
+      const acceptedV2 =
+        res.response.accepted &&
+        !res.response.stale &&
+        (res.response.hubSchemaVersion ?? 1) >= BACKFILL_SCHEMA_VERSION;
+      if (!acceptedV2 || res.hasIncomplete) return;
+    }
+
+    this.stateStore.markBackfilled(new Date(nowMs).toISOString(), BACKFILL_SCHEMA_VERSION);
   }
 
   private async collectAndSendSlice(params: {
