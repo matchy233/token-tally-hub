@@ -635,23 +635,30 @@ describe("Agent uploads for the Hub's Usage screen", () => {
       now: () => Date.parse("2026-12-19T18:15:30.000Z"),
     });
 
-    // Tick 1 returns stale -> watermark must NOT advance
+    // Tick 1 returns stale -> rowid cursor must NOT advance
     await collector.collectOnce();
     expect(sent).toHaveLength(1);
     expect(sent[0]!.quotaSnapshots).toHaveLength(4);
     expect(sent[0]!.quotaSnapshots.some((s) => s.accountKey === "codex-passive")).toBe(false);
     expect(sent[0]!.creditRedemptions).toHaveLength(1);
     expect(sent[0]!.creditRedemptions[0]!.accountKey).not.toBe("codex-passive");
-    expect(stateStore.get().quotaHistoryWatermarkMs).toBeUndefined();
+    expect(stateStore.get().quotaHistorySnapshotRowid).toBeUndefined();
+    expect(stateStore.get().quotaHistoryRedemptionRowid).toBeUndefined();
 
-    // Tick 2 succeeds -> watermark advances to t2
+    // Tick 2 succeeds -> cursor advances to current max rowids
     await collector.collectOnce();
     expect(sent).toHaveLength(2);
     expect(sent[1]!.quotaSnapshots).toHaveLength(4);
-    expect(stateStore.get().quotaHistoryWatermarkMs).toBe(t2);
+    expect(stateStore.get().quotaHistorySnapshotRowid).toBe(4);
+    expect(stateStore.get().quotaHistoryRedemptionRowid).toBe(1);
 
-    // Insert one newer row at t3; tick 3 uploads only the newer row
+    // Insert a late out-of-order row with captured_at_ms OLDER than t1 (e.g. cached Paseo/passive write)
+    // and a newer row at t3; tick 3 must upload BOTH rows via rowid tracking.
+    const t0 = Date.parse("2026-12-19T11:30:00.000Z");
     const db2 = new DatabaseSync(dbPath);
+    db2
+      .prepare(`INSERT INTO quota_snapshots VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run("codex", "alice@example.com", "weekly", t0, "alice@example.com", "Pro", "Weekly", 604800, 6, 94, null, "paseo");
     db2
       .prepare(`INSERT INTO quota_snapshots VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
       .run("antigravity", "bob@example.com", "3p-weekly", t3, "bob@example.com", null, "Claude and GPT · Weekly", 604800, 35, 65, null, "paseo");
@@ -659,12 +666,22 @@ describe("Agent uploads for the Hub's Usage screen", () => {
 
     await collector.collectOnce();
     expect(sent).toHaveLength(3);
-    expect(sent[2]!.quotaSnapshots).toHaveLength(1);
-    expect(sent[2]!.quotaSnapshots[0]!.capturedAtMs).toBe(t3);
-    expect(stateStore.get().quotaHistoryWatermarkMs).toBe(t3);
+    expect(sent[2]!.quotaSnapshots.map((s) => s.capturedAtMs)).toEqual([t0, t3]);
+    expect(stateStore.get().quotaHistorySnapshotRowid).toBe(6);
+
+    // Tick 4 with no new rows uploads zero history snapshots and keeps cursor stable
+    await collector.collectOnce();
+    expect(sent).toHaveLength(4);
+    expect(sent[3]!.quotaSnapshots).toHaveLength(0);
+    expect(stateStore.get().quotaHistorySnapshotRowid).toBe(6);
+
+    // Reloading state from disk preserves rowid cursors
+    const reloaded = new AgentStateStore(dataDir);
+    expect(reloaded.get().quotaHistorySnapshotRowid).toBe(6);
+    expect(reloaded.get().quotaHistoryRedemptionRowid).toBe(1);
   });
 
-  it("does not skip same-millisecond rows when quota-history sync hits batchLimit", async () => {
+  it("paginates same-millisecond rows cleanly via rowid and resets cursor if DB is recreated", async () => {
     const dataDir = makeTmpDir();
     const dbPath = NodePath.join(dataDir, "quota-history.sqlite");
     const db = new DatabaseSync(dbPath);
@@ -741,15 +758,43 @@ describe("Agent uploads for the Hub's Usage screen", () => {
     });
 
     await collector.collectOnce();
-    expect(stateStore.get().quotaHistoryWatermarkMs).toBe(t2 - 1);
+    expect(stateStore.get().quotaHistorySnapshotRowid).toBe(2);
     await collector.collectOnce();
-    expect(stateStore.get().quotaHistoryWatermarkMs).toBe(t2);
+    expect(stateStore.get().quotaHistorySnapshotRowid).toBe(3);
 
-    const allWindowIds = new Set(sent.flatMap((p) => p.quotaSnapshots.map((s) => s.windowId)));
-    expect([...allWindowIds].sort()).toEqual(["3p-weekly", "gemini-5h", "gemini-weekly"]);
+    const allWindowIds = sent.flatMap((p) => p.quotaSnapshots.map((s) => s.windowId));
+    expect(allWindowIds).toEqual(["gemini-5h", "gemini-weekly", "3p-weekly"]);
+
+    // Recreate DB with a single row (max rowid 1 < stored 3) -> cursor must reset and read row 1.
+    NodeFS.unlinkSync(dbPath);
+    const dbRecreated = new DatabaseSync(dbPath);
+    dbRecreated.exec(`
+      CREATE TABLE quota_snapshots (
+        provider TEXT NOT NULL,
+        account_key TEXT NOT NULL,
+        window_id TEXT NOT NULL,
+        captured_at_ms INTEGER NOT NULL,
+        account_label TEXT,
+        plan_label TEXT,
+        window_label TEXT NOT NULL,
+        duration_seconds INTEGER,
+        used_pct REAL NOT NULL,
+        remaining_pct REAL NOT NULL,
+        resets_at_ms INTEGER,
+        source TEXT NOT NULL
+      );
+    `);
+    dbRecreated
+      .prepare(`INSERT INTO quota_snapshots VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run("antigravity", "a@example.com", "recreated-window", t2, "a@example.com", null, "Recreated", 3600, 5, 95, null, "paseo");
+    dbRecreated.close();
+
+    await collector.collectOnce();
+    expect(sent[2]!.quotaSnapshots.map((s) => s.windowId)).toEqual(["recreated-window"]);
+    expect(stateStore.get().quotaHistorySnapshotRowid).toBe(1);
   });
 
-  it("flushes a single millisecond exceeding batchLimit and degrades cleanly on unreadable DB", async () => {
+  it("degrades cleanly on unreadable DB and skips rows older than minCapturedAtMs", async () => {
     const dataDir = makeTmpDir();
     const { readPaseoQuotaHistory } = await import("./paseoQuotaHistory.js");
 
@@ -758,13 +803,15 @@ describe("Agent uploads for the Hub's Usage screen", () => {
     expect(
       readPaseoQuotaHistory({
         dbPath: corruptPath,
-        sinceMs: 0,
+        afterSnapshotRowid: 0,
+        afterRedemptionRowid: 0,
+        minCapturedAtMs: 0,
         codexAccountKey: "codex@example.com",
         codexAccountLabel: "codex@example.com",
       }),
-    ).toEqual({ snapshots: [], creditRedemptions: [], nextWatermarkMs: null });
+    ).toEqual({ snapshots: [], creditRedemptions: [], nextCursor: null });
 
-    const dbPath = NodePath.join(dataDir, "same-ms.sqlite");
+    const dbPath = NodePath.join(dataDir, "retention.sqlite");
     const db = new DatabaseSync(dbPath);
     db.exec(`
       CREATE TABLE quota_snapshots (
@@ -782,31 +829,23 @@ describe("Agent uploads for the Hub's Usage screen", () => {
         source TEXT NOT NULL
       );
     `);
-    const t = Date.parse("2026-12-19T12:00:00.000Z");
+    const oldMs = Date.parse("2025-01-01T00:00:00.000Z");
+    const freshMs = Date.parse("2026-12-19T12:00:00.000Z");
     const ins = db.prepare(`INSERT INTO quota_snapshots VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
-    ins.run("antigravity", "a@example.com", "w1", t, "a@example.com", null, "W1", 3600, 10, 90, null, "paseo");
-    ins.run("antigravity", "a@example.com", "w2", t, "a@example.com", null, "W2", 3600, 20, 80, null, "paseo");
-    ins.run("antigravity", "a@example.com", "w3", t, "a@example.com", null, "W3", 3600, 30, 70, null, "paseo");
+    ins.run("antigravity", "a@example.com", "old-row", oldMs, "a@example.com", null, "Old", 3600, 10, 90, null, "paseo");
+    ins.run("antigravity", "a@example.com", "fresh-row", freshMs, "a@example.com", null, "Fresh", 3600, 20, 80, null, "paseo");
     db.close();
 
-    const first = readPaseoQuotaHistory({
+    const batch = readPaseoQuotaHistory({
       dbPath,
-      sinceMs: 0,
+      afterSnapshotRowid: 0,
+      afterRedemptionRowid: 0,
+      minCapturedAtMs: Date.parse("2026-06-01T00:00:00.000Z"),
       codexAccountKey: "codex@example.com",
       codexAccountLabel: "codex@example.com",
-      batchLimit: 2,
     });
-    expect(first.nextWatermarkMs).toBe(t - 1);
-
-    const second = readPaseoQuotaHistory({
-      dbPath,
-      sinceMs: first.nextWatermarkMs!,
-      codexAccountKey: "codex@example.com",
-      codexAccountLabel: "codex@example.com",
-      batchLimit: 2,
-    });
-    expect(second.snapshots.map((s) => s.windowId).sort()).toEqual(["w1", "w2", "w3"]);
-    expect(second.nextWatermarkMs).toBe(t);
+    expect(batch.snapshots.map((s) => s.windowId)).toEqual(["fresh-row"]);
+    expect(batch.nextCursor).toEqual({ snapshotRowid: 2, redemptionRowid: 0 });
   });
 
   it("enriches bare Antigravity reports and generic history rows with the default consumer OAuth email", async () => {

@@ -53,6 +53,7 @@ import {
 import {
   defaultPaseoQuotaHistoryDbPath,
   readPaseoQuotaHistory,
+  type QuotaHistoryCursor,
 } from "./paseoQuotaHistory.js";
 import type { AgentStateStore } from "./state.js";
 import packageJson from "../package.json" with { type: "json" };
@@ -522,7 +523,7 @@ export class AgentCollector {
     let limits: LimitsReading[] | null = null;
     const quotaSnapshots: QuotaSnapshotInput[] = [];
     const creditRedemptions: CreditRedemptionInput[] = [];
-    let quotaHistoryWatermarkMs: number | null = null;
+    let quotaHistoryCursor: QuotaHistoryCursor | null = null;
 
     if (includeRealtimeExtras) {
       const defaultAntigravityEmail = readDefaultAntigravityEmail(this.home);
@@ -535,7 +536,7 @@ export class AgentCollector {
       for (const report of usageReports ?? []) {
         quotaSnapshots.push(...usageReportToQuotaSnapshots(report));
       }
-      quotaHistoryWatermarkMs = await this.collectQuotaSnapshots(
+      quotaHistoryCursor = await this.collectQuotaSnapshots(
         machineId,
         nowMs,
         passiveCodexDays,
@@ -578,8 +579,8 @@ export class AgentCollector {
     try {
       const response = await this.hubClient.ingest(payload);
       this.backoff.recordSuccess("hub:ingest");
-      if (response.accepted && !response.stale && quotaHistoryWatermarkMs !== null) {
-        this.stateStore.markQuotaHistorySynced(quotaHistoryWatermarkMs);
+      if (response.accepted && !response.stale && quotaHistoryCursor !== null) {
+        this.stateStore.markQuotaHistorySynced(quotaHistoryCursor);
       }
       return {
         response,
@@ -623,16 +624,17 @@ export class AgentCollector {
     quotaSnapshots: QuotaSnapshotInput[],
     creditRedemptions: CreditRedemptionInput[],
     defaultAntigravityEmail: string | null,
-  ): Promise<number | null> {
+  ): Promise<QuotaHistoryCursor | null> {
     const codexDirs = codexDirectories(this.environment, this.home);
     const codexIdentity = await resolveCodexIdentity({ codexDirs, machineId });
 
-    const historySinceMs =
-      this.stateStore.get().quotaHistoryWatermarkMs ??
-      nowMs - Math.max(this.backfillDays, this.upgradeBackfillDays) * DAY_MS;
+    const state = this.stateStore.get();
+    const minCapturedAtMs = nowMs - Math.max(this.backfillDays, this.upgradeBackfillDays) * DAY_MS;
     const pluginHistory = readPaseoQuotaHistory({
       dbPath: this.paseoQuotaHistoryDbPath,
-      sinceMs: historySinceMs,
+      afterSnapshotRowid: state.quotaHistorySnapshotRowid ?? 0,
+      afterRedemptionRowid: state.quotaHistoryRedemptionRowid ?? 0,
+      minCapturedAtMs,
       codexAccountKey: codexIdentity.accountKey,
       codexAccountLabel: codexIdentity.accountLabel,
       antigravityAccountEmail: defaultAntigravityEmail,
@@ -671,7 +673,7 @@ export class AgentCollector {
       await this.tryPollClaudeQuotas(machineId, nowMs, quotaSnapshots);
     }
 
-    return pluginHistory.nextWatermarkMs;
+    return pluginHistory.nextCursor;
   }
 
   private async tryPollCodexQuota(

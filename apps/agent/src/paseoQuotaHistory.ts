@@ -10,9 +10,16 @@ import {
 const DEFAULT_BATCH_LIMIT = 5000;
 const GENERIC_CODEX_KEYS = new Set(["codex-passive", "codex-local"]);
 
+export interface QuotaHistoryCursor {
+  readonly snapshotRowid: number;
+  readonly redemptionRowid: number;
+}
+
 export interface ReadPaseoQuotaHistoryOptions {
   readonly dbPath: string;
-  readonly sinceMs: number;
+  readonly afterSnapshotRowid: number;
+  readonly afterRedemptionRowid: number;
+  readonly minCapturedAtMs: number;
   readonly codexAccountKey: string;
   readonly codexAccountLabel: string;
   readonly antigravityAccountEmail?: string | null;
@@ -22,10 +29,11 @@ export interface ReadPaseoQuotaHistoryOptions {
 export interface PaseoQuotaHistoryBatch {
   readonly snapshots: QuotaSnapshotInput[];
   readonly creditRedemptions: CreditRedemptionInput[];
-  readonly nextWatermarkMs: number | null;
+  readonly nextCursor: QuotaHistoryCursor | null;
 }
 
 interface RawSnapshotRow {
+  readonly rowid: unknown;
   readonly provider: unknown;
   readonly account_key: unknown;
   readonly account_label: unknown;
@@ -41,6 +49,7 @@ interface RawSnapshotRow {
 }
 
 interface RawRedemptionRow {
+  readonly rowid: unknown;
   readonly provider: unknown;
   readonly account_key: unknown;
   readonly at_ms: unknown;
@@ -106,40 +115,58 @@ function parseSnapshotRow(
   return parsed.success ? parsed.data : null;
 }
 
+function readTableMaxRowid(
+  db: DatabaseSync,
+  table: "quota_snapshots" | "quota_credit_redemptions",
+): number {
+  const row = db
+    .prepare(`SELECT COALESCE(MAX(rowid), 0) AS max_rowid FROM ${table}`)
+    .get() as { max_rowid?: unknown } | undefined;
+  return typeof row?.max_rowid === "number" &&
+    Number.isSafeInteger(row.max_rowid) &&
+    row.max_rowid >= 0
+    ? row.max_rowid
+    : 0;
+}
+
+function resolveBatchNextRowid(
+  rows: readonly { readonly rowid: unknown }[],
+  batchLimit: number,
+  maxRowid: number,
+): number {
+  if (rows.length < batchLimit) return maxRowid;
+  const lastRowid = rows[rows.length - 1]?.rowid;
+  return typeof lastRowid === "number" && Number.isSafeInteger(lastRowid) && lastRowid >= 0
+    ? lastRowid
+    : maxRowid;
+}
+
 function readCreditRedemptions(
   db: DatabaseSync,
-  sinceMs: number,
-  untilMs: number | null,
+  afterRowid: number,
+  minAtMs: number,
   codexAccountKey: string,
   codexAccountLabel: string,
   antigravityAccountEmail: string | null,
   batchLimit: number,
-): { redemptions: CreditRedemptionInput[]; maxAtMs: number | null } {
+): { redemptions: CreditRedemptionInput[]; nextRowid: number } {
   try {
-    const rows = (
-      untilMs !== null
-        ? db
-            .prepare(
-              `SELECT provider, account_key, at_ms
-               FROM quota_credit_redemptions
-               WHERE at_ms > ? AND at_ms <= ?
-               ORDER BY at_ms ASC
-               LIMIT ?`,
-            )
-            .all(sinceMs, untilMs, batchLimit)
-        : db
-            .prepare(
-              `SELECT provider, account_key, at_ms
-               FROM quota_credit_redemptions
-               WHERE at_ms > ?
-               ORDER BY at_ms ASC
-               LIMIT ?`,
-            )
-            .all(sinceMs, batchLimit)
-    ) as unknown as RawRedemptionRow[];
+    const maxRowid = readTableMaxRowid(db, "quota_credit_redemptions");
+    if (maxRowid === 0) return { redemptions: [], nextRowid: 0 };
+    const effectiveAfter = maxRowid < afterRowid ? 0 : Math.max(0, afterRowid);
+    if (effectiveAfter === maxRowid) return { redemptions: [], nextRowid: maxRowid };
+
+    const rows = db
+      .prepare(
+        `SELECT rowid, provider, account_key, at_ms
+         FROM quota_credit_redemptions
+         WHERE rowid > ? AND rowid <= ? AND at_ms >= ?
+         ORDER BY rowid ASC
+         LIMIT ?`,
+      )
+      .all(effectiveAfter, maxRowid, minAtMs, batchLimit) as unknown as RawRedemptionRow[];
 
     const redemptions: CreditRedemptionInput[] = [];
-    let maxAtMs: number | null = null;
     for (const row of rows) {
       const account = unifyGenericAccount(
         row.provider,
@@ -154,74 +181,69 @@ function readCreditRedemptions(
         accountKey: account.accountKey,
         atMs: row.at_ms,
       });
-      if (!parsed.success) continue;
-      redemptions.push(parsed.data);
-      if (maxAtMs === null || parsed.data.atMs > maxAtMs) {
-        maxAtMs = parsed.data.atMs;
-      }
+      if (parsed.success) redemptions.push(parsed.data);
     }
-    return { redemptions, maxAtMs };
+    return {
+      redemptions,
+      nextRowid: resolveBatchNextRowid(rows, batchLimit, maxRowid),
+    };
   } catch {
-    return { redemptions: [], maxAtMs: null };
+    return { redemptions: [], nextRowid: Math.max(0, afterRowid) };
   }
 }
 
-const SNAPSHOT_SELECT = `SELECT provider, account_key, account_label, plan_label, window_id, window_label,
+const SNAPSHOT_SELECT = `SELECT rowid, provider, account_key, account_label, plan_label, window_id, window_label,
                 duration_seconds, captured_at_ms, used_pct, remaining_pct, resets_at_ms, source
          FROM quota_snapshots`;
 
-function maxCapturedAtMs(rows: readonly RawSnapshotRow[]): number | null {
-  let maxMs: number | null = null;
-  for (const row of rows) {
-    if (typeof row.captured_at_ms === "number" && Number.isFinite(row.captured_at_ms)) {
-      maxMs = maxMs === null ? row.captured_at_ms : Math.max(maxMs, row.captured_at_ms);
-    }
-  }
-  return maxMs;
-}
-
 function readSnapshotPage(
   db: DatabaseSync,
-  sinceMs: number,
+  afterRowid: number,
+  minCapturedAtMs: number,
   batchLimit: number,
-): { rows: RawSnapshotRow[]; hasMore: boolean; watermarkMs: number | null } {
-  const rawRows = db
-    .prepare(`${SNAPSHOT_SELECT} WHERE captured_at_ms > ? ORDER BY captured_at_ms ASC LIMIT ?`)
-    .all(sinceMs, batchLimit + 1) as unknown as RawSnapshotRow[];
+): { rows: RawSnapshotRow[]; nextRowid: number } {
+  // Bound by current max rowid before reading so concurrent writes are picked up on the next tick.
+  const maxRowid = readTableMaxRowid(db, "quota_snapshots");
+  if (maxRowid === 0) return { rows: [], nextRowid: 0 };
+  const effectiveAfter = maxRowid < afterRowid ? 0 : Math.max(0, afterRowid);
+  if (effectiveAfter === maxRowid) return { rows: [], nextRowid: maxRowid };
 
-  const hasMore = rawRows.length > batchLimit;
-  const pageRows = hasMore ? rawRows.slice(0, batchLimit) : rawRows;
-  const maxRowMs = maxCapturedAtMs(pageRows);
-  const nextRowMs = hasMore ? rawRows[batchLimit]?.captured_at_ms : undefined;
-  const splitBoundary = hasMore && maxRowMs !== null && nextRowMs === maxRowMs;
+  const rows = db
+    .prepare(
+      `${SNAPSHOT_SELECT}
+       WHERE rowid > ? AND rowid <= ? AND captured_at_ms >= ?
+       ORDER BY rowid ASC
+       LIMIT ?`,
+    )
+    .all(effectiveAfter, maxRowid, minCapturedAtMs, batchLimit) as unknown as RawSnapshotRow[];
 
-  if (splitBoundary && maxRowMs <= sinceMs + 1) {
-    // All rows in this page share the first millisecond after sinceMs; flush the whole millisecond to guarantee progress.
-    const rows = db
-      .prepare(`${SNAPSHOT_SELECT} WHERE captured_at_ms = ?`)
-      .all(maxRowMs) as unknown as RawSnapshotRow[];
-    return { rows, hasMore: true, watermarkMs: maxRowMs };
-  }
-
-  // Step back 1 ms so rows sharing the boundary millisecond are fetched on the next tick.
-  const watermarkMs = splitBoundary ? maxRowMs - 1 : maxRowMs;
-  return { rows: pageRows, hasMore, watermarkMs };
+  return {
+    rows,
+    nextRowid: resolveBatchNextRowid(rows, batchLimit, maxRowid),
+  };
 }
 
 export function readPaseoQuotaHistory(
   options: ReadPaseoQuotaHistoryOptions,
 ): PaseoQuotaHistoryBatch {
-  const { dbPath, sinceMs, codexAccountKey, codexAccountLabel } = options;
+  const {
+    dbPath,
+    afterSnapshotRowid,
+    afterRedemptionRowid,
+    minCapturedAtMs,
+    codexAccountKey,
+    codexAccountLabel,
+  } = options;
   const antigravityAccountEmail = options.antigravityAccountEmail ?? null;
   const batchLimit = Math.max(1, options.batchLimit ?? DEFAULT_BATCH_LIMIT);
   if (!NodeFS.existsSync(dbPath)) {
-    return { snapshots: [], creditRedemptions: [], nextWatermarkMs: null };
+    return { snapshots: [], creditRedemptions: [], nextCursor: null };
   }
 
   let db: DatabaseSync | null = null;
   try {
     db = new DatabaseSync(dbPath, { readOnly: true });
-    const page = readSnapshotPage(db, sinceMs, batchLimit);
+    const page = readSnapshotPage(db, afterSnapshotRowid, minCapturedAtMs, batchLimit);
     const snapshots: QuotaSnapshotInput[] = [];
     for (const row of page.rows) {
       const parsed = parseSnapshotRow(
@@ -233,26 +255,26 @@ export function readPaseoQuotaHistory(
       if (parsed) snapshots.push(parsed);
     }
 
-    const { redemptions, maxAtMs } = readCreditRedemptions(
+    const { redemptions, nextRowid: redemptionRowid } = readCreditRedemptions(
       db,
-      sinceMs,
-      page.hasMore ? page.watermarkMs : null,
+      afterRedemptionRowid,
+      minCapturedAtMs,
       codexAccountKey,
       codexAccountLabel,
       antigravityAccountEmail,
       batchLimit,
     );
 
-    const nextWatermarkMs =
-      page.watermarkMs === null
-        ? maxAtMs
-        : maxAtMs === null
-          ? page.watermarkMs
-          : Math.max(page.watermarkMs, maxAtMs);
-
-    return { snapshots, creditRedemptions: redemptions, nextWatermarkMs };
+    return {
+      snapshots,
+      creditRedemptions: redemptions,
+      nextCursor: {
+        snapshotRowid: page.nextRowid,
+        redemptionRowid,
+      },
+    };
   } catch {
-    return { snapshots: [], creditRedemptions: [], nextWatermarkMs: null };
+    return { snapshots: [], creditRedemptions: [], nextCursor: null };
   } finally {
     db?.close();
   }

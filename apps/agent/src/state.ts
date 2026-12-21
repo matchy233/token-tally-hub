@@ -3,12 +3,15 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
+import type { QuotaHistoryCursor } from "./paseoQuotaHistory.js";
+
 export interface AgentState {
   readonly machineId: string;
   readonly lastSeq: number;
   readonly backfilledAt?: string;
   readonly backfillVersion?: number;
-  readonly quotaHistoryWatermarkMs?: number;
+  readonly quotaHistorySnapshotRowid?: number;
+  readonly quotaHistoryRedemptionRowid?: number;
 }
 
 export function defaultAgentDataDir(home: string = NodeOS.homedir()): string {
@@ -20,6 +23,12 @@ export function defaultAgentDataDir(home: string = NodeOS.homedir()): string {
   }
   const xdg = process.env["XDG_STATE_HOME"] || NodePath.join(home, ".local", "state");
   return NodePath.join(xdg, "token-tally-agent");
+}
+
+function readNonNegativeInt(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0
+    ? value
+    : undefined;
 }
 
 function sanitizeMachineId(raw: string): string {
@@ -54,18 +63,15 @@ export class AgentStateStore {
         raw.backfillVersion > 0
           ? raw.backfillVersion
           : undefined;
-      const quotaHistoryWatermarkMs =
-        typeof raw.quotaHistoryWatermarkMs === "number" &&
-        Number.isFinite(raw.quotaHistoryWatermarkMs) &&
-        raw.quotaHistoryWatermarkMs > 0
-          ? Math.round(raw.quotaHistoryWatermarkMs)
-          : undefined;
+      const quotaHistorySnapshotRowid = readNonNegativeInt(raw.quotaHistorySnapshotRowid);
+      const quotaHistoryRedemptionRowid = readNonNegativeInt(raw.quotaHistoryRedemptionRowid);
       const state: AgentState = {
         machineId: sanitizeMachineId(machineId),
         lastSeq,
         ...(typeof raw.backfilledAt === "string" ? { backfilledAt: raw.backfilledAt } : {}),
         ...(backfillVersion !== undefined ? { backfillVersion } : {}),
-        ...(quotaHistoryWatermarkMs !== undefined ? { quotaHistoryWatermarkMs } : {}),
+        ...(quotaHistorySnapshotRowid !== undefined ? { quotaHistorySnapshotRowid } : {}),
+        ...(quotaHistoryRedemptionRowid !== undefined ? { quotaHistoryRedemptionRowid } : {}),
       };
       this.persist(state);
       return state;
@@ -115,18 +121,20 @@ export class AgentStateStore {
     this.persist(next);
   }
 
-  markQuotaHistorySynced(watermarkMs: number): void {
-    const rounded = Math.round(watermarkMs);
-    if (!Number.isFinite(rounded) || rounded <= 0) return;
+  markQuotaHistorySynced(cursor: QuotaHistoryCursor): void {
+    const snapshotRowid = readNonNegativeInt(cursor.snapshotRowid);
+    const redemptionRowid = readNonNegativeInt(cursor.redemptionRowid);
+    if (snapshotRowid === undefined || redemptionRowid === undefined) return;
     if (
-      this.state.quotaHistoryWatermarkMs !== undefined &&
-      rounded <= this.state.quotaHistoryWatermarkMs
+      this.state.quotaHistorySnapshotRowid === snapshotRowid &&
+      this.state.quotaHistoryRedemptionRowid === redemptionRowid
     ) {
       return;
     }
     const next: AgentState = {
       ...this.state,
-      quotaHistoryWatermarkMs: rounded,
+      quotaHistorySnapshotRowid: snapshotRowid,
+      quotaHistoryRedemptionRowid: redemptionRowid,
     };
     this.state = next;
     this.persist(next);
