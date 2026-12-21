@@ -15,7 +15,7 @@
       "dependencies": {
         "@token-tally/hub-client": "workspace:*",
         "@token-tally/protocol": "workspace:*",
-        "paseo-token-tally": "0.4.4",
+        "paseo-token-tally": "0.4.5",
         "zod": "4.6.7",
       },
     },
@@ -24,7 +24,7 @@
       "version": "0.3.0",
       "dependencies": {
         "@token-tally/protocol": "workspace:*",
-        "paseo-token-tally": "0.4.4",
+        "paseo-token-tally": "0.4.5",
         "zod": "4.6.7",
       },
       "devDependencies": {
@@ -39,7 +39,7 @@
         "@token-tally/hub-client": "workspace:*",
         "@token-tally/protocol": "workspace:*",
         "lucide-react": "^0.511.0",
-        "paseo-token-tally": "0.4.4",
+        "paseo-token-tally": "0.4.5",
         "react": "19.1.0",
         "react-dom": "19.1.0",
         "react-native-web": "0.21.4",
@@ -66,7 +66,7 @@
       "name": "@token-tally/protocol",
       "version": "0.3.0",
       "dependencies": {
-        "paseo-token-tally": "0.4.4",
+        "paseo-token-tally": "0.4.5",
         "zod": "4.6.7",
       },
     },
@@ -656,7 +656,7 @@
 
     "parseurl": ["parseurl@1.3.3", "", {}, "sha512-CiyeOxFT/JZyN5m0z9PfXw4SCBJ6Sygz1Dpl0wqjlhDEGGBP1GnsUVEL0p63hoG1fcj3fHynXi9NYO4nWOL+qQ=="],
 
-    "paseo-token-tally": ["paseo-token-tally@0.4.4", "", { "dependencies": { "zod": "^4.0.0" }, "peerDependencies": { "@getpaseo/plugin": ">=0.22.0", "react": "^19.0.0", "react-native": ">=0.79.0" }, "optionalPeers": ["@getpaseo/plugin", "react", "react-native"] }, "sha512-YO5KQ/6s2QElcwObQVMhD3u2dDFbkbmQDmjRTCw6VXkxMRUyTa3HcQWub5iagNugySMOD9ERCm+cSyiofztYtA=="],
+    "paseo-token-tally": ["paseo-token-tally@0.4.5", "", { "dependencies": { "zod": "^4.0.0" }, "peerDependencies": { "@getpaseo/plugin": ">=0.22.0", "react": "^19.0.0", "react-native": ">=0.79.0" }, "optionalPeers": ["@getpaseo/plugin", "react", "react-native"] }, "sha512-Zbme9hSj0nzJX4wNxnwYz1xM8qo7faZ5R8fd6/UkaBjJV7Aryzm06/IgrVykYAf6UwFjsGiPUqp4Y/w/iWkY4A=="],
 
     "path-exists": ["path-exists@4.0.0", "", {}, "sha512-ak9Qy5Q7jYb2Wwcey5Fpvg2KoAc/ZIhLSLOSBmRmygPsGwkVVt0fZa0qrtMz+m6tJTAHfZQ8FnmB4MG4LWy7/w=="],
 
