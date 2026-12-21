@@ -1,4 +1,6 @@
-FROM node:24-slim AS builder
+# The Hub runtime has no native addons (SQLite is node:sqlite), so the build runs once on the
+# build host and only the runtime stage is per target platform.
+FROM --platform=$BUILDPLATFORM node:24-slim AS builder
 
 ENV PNPM_HOME="/pnpm"
 ENV PATH="$PNPM_HOME:$PATH"
