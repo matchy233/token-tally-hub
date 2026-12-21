@@ -1,6 +1,7 @@
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "bun:test";
 import type { UsageService } from "paseo-token-tally/core";
 import type { HubClient } from "@token-tally/hub-client";
@@ -20,7 +21,7 @@ function makeTmpDir(): string {
 afterEach(() => {
   while (tmpDirs.length > 0) {
     const d = tmpDirs.pop()!;
-    NodeFS.rmSync(d, { recursive: true, force: true });
+    NodeFS.rmSync(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -538,5 +539,390 @@ describe("Agent uploads for the Hub's Usage screen", () => {
         sessions: 5,
       },
     });
+  });
+
+  it("syncs local Paseo quota-history.sqlite incrementally, unifies codex-passive, and only advances watermark on accepted non-stale ingest", async () => {
+    const dataDir = makeTmpDir();
+    const paseoHome = NodePath.join(dataDir, ".paseo");
+    const dbDir = NodePath.join(paseoHome, "token-tally");
+    NodeFS.mkdirSync(dbDir, { recursive: true });
+    const dbPath = NodePath.join(dbDir, "quota-history.sqlite");
+
+    const db = new DatabaseSync(dbPath);
+    db.exec(`
+      CREATE TABLE quota_snapshots (
+        provider TEXT NOT NULL,
+        account_key TEXT NOT NULL,
+        window_id TEXT NOT NULL,
+        captured_at_ms INTEGER NOT NULL,
+        account_label TEXT,
+        plan_label TEXT,
+        window_label TEXT NOT NULL,
+        duration_seconds INTEGER,
+        used_pct REAL NOT NULL,
+        remaining_pct REAL NOT NULL,
+        resets_at_ms INTEGER,
+        source TEXT NOT NULL
+      );
+      CREATE TABLE quota_credit_redemptions (
+        provider TEXT NOT NULL,
+        account_key TEXT NOT NULL,
+        at_ms INTEGER NOT NULL
+      );
+    `);
+
+    const t1 = Date.parse("2026-12-19T12:00:00.000Z");
+    const t2 = Date.parse("2026-12-19T13:00:00.000Z");
+    const t3 = Date.parse("2026-12-19T14:00:00.000Z");
+    const insertSnap = db.prepare(
+      `INSERT INTO quota_snapshots VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    insertSnap.run("codex", "codex-passive", "weekly", t1, "Local history", null, "Weekly", 604800, 7, 93, null, "passive");
+    insertSnap.run("codex", "alice@example.com", "weekly", t2, "alice@example.com", "Pro", "Weekly", 604800, 9, 91, null, "cli");
+    insertSnap.run("claude", "alice@example.com", "seven_day", t2, "alice@example.com", "Pro", "Weekly", 604800, 8, 92, null, "paseo");
+    insertSnap.run("antigravity", "bob@example.com", "3p-weekly", t2, "bob@example.com", null, "Claude and GPT · Weekly", 604800, 30.8, 69.2, null, "cli");
+    db.prepare(`INSERT INTO quota_credit_redemptions VALUES (?, ?, ?)`).run("codex", "codex-passive", t1);
+    db.close();
+
+    const sent: IngestPayload[] = [];
+    let staleNext = true;
+    const hub = {
+      ingest: async (p: IngestPayload) => {
+        sent.push(p);
+        const stale = staleNext;
+        staleNext = false;
+        return {
+          accepted: !stale,
+          stale,
+          machineId: p.machineId,
+          seq: p.seq,
+          hubSchemaVersion: 2,
+          usageBucketsReplaced: 0,
+          activityBucketsReplaced: 0,
+          quotaSnapshotsRecorded: p.quotaSnapshots.length,
+          resetsDetected: 0,
+        };
+      },
+      acquireLease: async () => ({ granted: false, expiresAtMs: 0 }),
+    } as unknown as HubClient;
+
+    const usageService = {
+      readSummary: async () => ({
+        generatedAt: "2026-12-19T18:15:30.000Z",
+        since: "2026-12-19T00:00:00.000Z",
+        until: "2026-12-19T19:00:00.000Z",
+        resolution: "hour",
+        timeZone: "UTC",
+        buckets: [],
+        activityBuckets: [],
+        sources: [{ provider: "claude", status: "ok", sessions: 0, scannedFiles: 0 }],
+        pricingVersion: "2026-04-01",
+      }),
+      flush: async () => {},
+    } as unknown as UsageService;
+
+    const stateStore = new AgentStateStore(dataDir, "test-pc");
+    stateStore.markBackfilled("2026-12-19T00:00:00.000Z", 2);
+
+    const collector = new AgentCollector({
+      hubClient: hub,
+      stateStore,
+      dataDir,
+      home: dataDir,
+      environment: { PASEO_HOME: paseoHome },
+      usageService,
+      readUsageReports: async () => null,
+      now: () => Date.parse("2026-12-19T18:15:30.000Z"),
+    });
+
+    // Tick 1 returns stale -> watermark must NOT advance
+    await collector.collectOnce();
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.quotaSnapshots).toHaveLength(4);
+    expect(sent[0]!.quotaSnapshots.some((s) => s.accountKey === "codex-passive")).toBe(false);
+    expect(sent[0]!.creditRedemptions).toHaveLength(1);
+    expect(sent[0]!.creditRedemptions[0]!.accountKey).not.toBe("codex-passive");
+    expect(stateStore.get().quotaHistoryWatermarkMs).toBeUndefined();
+
+    // Tick 2 succeeds -> watermark advances to t2
+    await collector.collectOnce();
+    expect(sent).toHaveLength(2);
+    expect(sent[1]!.quotaSnapshots).toHaveLength(4);
+    expect(stateStore.get().quotaHistoryWatermarkMs).toBe(t2);
+
+    // Insert one newer row at t3; tick 3 uploads only the newer row
+    const db2 = new DatabaseSync(dbPath);
+    db2
+      .prepare(`INSERT INTO quota_snapshots VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run("antigravity", "bob@example.com", "3p-weekly", t3, "bob@example.com", null, "Claude and GPT · Weekly", 604800, 35, 65, null, "paseo");
+    db2.close();
+
+    await collector.collectOnce();
+    expect(sent).toHaveLength(3);
+    expect(sent[2]!.quotaSnapshots).toHaveLength(1);
+    expect(sent[2]!.quotaSnapshots[0]!.capturedAtMs).toBe(t3);
+    expect(stateStore.get().quotaHistoryWatermarkMs).toBe(t3);
+  });
+
+  it("does not skip same-millisecond rows when quota-history sync hits batchLimit", async () => {
+    const dataDir = makeTmpDir();
+    const dbPath = NodePath.join(dataDir, "quota-history.sqlite");
+    const db = new DatabaseSync(dbPath);
+    db.exec(`
+      CREATE TABLE quota_snapshots (
+        provider TEXT NOT NULL,
+        account_key TEXT NOT NULL,
+        window_id TEXT NOT NULL,
+        captured_at_ms INTEGER NOT NULL,
+        account_label TEXT,
+        plan_label TEXT,
+        window_label TEXT NOT NULL,
+        duration_seconds INTEGER,
+        used_pct REAL NOT NULL,
+        remaining_pct REAL NOT NULL,
+        resets_at_ms INTEGER,
+        source TEXT NOT NULL
+      );
+    `);
+    const t1 = Date.parse("2026-12-19T12:00:00.000Z");
+    const t2 = Date.parse("2026-12-19T12:05:00.000Z");
+    const ins = db.prepare(`INSERT INTO quota_snapshots VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+    ins.run("antigravity", "a@example.com", "gemini-5h", t1, "a@example.com", null, "Gemini · 5h", 18000, 0, 100, null, "paseo");
+    ins.run("antigravity", "a@example.com", "gemini-weekly", t2, "a@example.com", null, "Gemini · Weekly", 604800, 29, 71, null, "paseo");
+    ins.run("antigravity", "a@example.com", "3p-weekly", t2, "a@example.com", null, "Claude and GPT · Weekly", 604800, 31, 69, null, "paseo");
+    db.close();
+
+    const sent: IngestPayload[] = [];
+    const hub = {
+      ingest: async (p: IngestPayload) => {
+        sent.push(p);
+        return {
+          accepted: true,
+          stale: false,
+          machineId: p.machineId,
+          seq: p.seq,
+          hubSchemaVersion: 2,
+          usageBucketsReplaced: 0,
+          activityBucketsReplaced: 0,
+          quotaSnapshotsRecorded: p.quotaSnapshots.length,
+          resetsDetected: 0,
+        };
+      },
+      acquireLease: async () => ({ granted: false, expiresAtMs: 0 }),
+    } as unknown as HubClient;
+    const usageService = {
+      readSummary: async () => ({
+        generatedAt: "2026-12-19T18:15:30.000Z",
+        since: "2026-12-19T00:00:00.000Z",
+        until: "2026-12-19T19:00:00.000Z",
+        resolution: "hour",
+        timeZone: "UTC",
+        buckets: [],
+        activityBuckets: [],
+        sources: [{ provider: "antigravity", status: "ok", sessions: 0, scannedFiles: 0 }],
+        pricingVersion: "2026-04-01",
+      }),
+      flush: async () => {},
+    } as unknown as UsageService;
+
+    const stateStore = new AgentStateStore(dataDir, "test-pc");
+    stateStore.markBackfilled("2026-12-19T00:00:00.000Z", 2);
+    const collector = new AgentCollector({
+      hubClient: hub,
+      stateStore,
+      dataDir,
+      home: dataDir,
+      environment: {},
+      usageService,
+      readUsageReports: async () => null,
+      paseoQuotaHistoryDbPath: dbPath,
+      quotaHistoryBatchLimit: 2,
+      now: () => Date.parse("2026-12-19T18:15:30.000Z"),
+    });
+
+    await collector.collectOnce();
+    expect(stateStore.get().quotaHistoryWatermarkMs).toBe(t2 - 1);
+    await collector.collectOnce();
+    expect(stateStore.get().quotaHistoryWatermarkMs).toBe(t2);
+
+    const allWindowIds = new Set(sent.flatMap((p) => p.quotaSnapshots.map((s) => s.windowId)));
+    expect([...allWindowIds].sort()).toEqual(["3p-weekly", "gemini-5h", "gemini-weekly"]);
+  });
+
+  it("flushes a single millisecond exceeding batchLimit and degrades cleanly on unreadable DB", async () => {
+    const dataDir = makeTmpDir();
+    const { readPaseoQuotaHistory } = await import("./paseoQuotaHistory.js");
+
+    const corruptPath = NodePath.join(dataDir, "corrupt.sqlite");
+    NodeFS.writeFileSync(corruptPath, "not a sqlite database");
+    expect(
+      readPaseoQuotaHistory({
+        dbPath: corruptPath,
+        sinceMs: 0,
+        codexAccountKey: "codex@example.com",
+        codexAccountLabel: "codex@example.com",
+      }),
+    ).toEqual({ snapshots: [], creditRedemptions: [], nextWatermarkMs: null });
+
+    const dbPath = NodePath.join(dataDir, "same-ms.sqlite");
+    const db = new DatabaseSync(dbPath);
+    db.exec(`
+      CREATE TABLE quota_snapshots (
+        provider TEXT NOT NULL,
+        account_key TEXT NOT NULL,
+        window_id TEXT NOT NULL,
+        captured_at_ms INTEGER NOT NULL,
+        account_label TEXT,
+        plan_label TEXT,
+        window_label TEXT NOT NULL,
+        duration_seconds INTEGER,
+        used_pct REAL NOT NULL,
+        remaining_pct REAL NOT NULL,
+        resets_at_ms INTEGER,
+        source TEXT NOT NULL
+      );
+    `);
+    const t = Date.parse("2026-12-19T12:00:00.000Z");
+    const ins = db.prepare(`INSERT INTO quota_snapshots VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+    ins.run("antigravity", "a@example.com", "w1", t, "a@example.com", null, "W1", 3600, 10, 90, null, "paseo");
+    ins.run("antigravity", "a@example.com", "w2", t, "a@example.com", null, "W2", 3600, 20, 80, null, "paseo");
+    ins.run("antigravity", "a@example.com", "w3", t, "a@example.com", null, "W3", 3600, 30, 70, null, "paseo");
+    db.close();
+
+    const first = readPaseoQuotaHistory({
+      dbPath,
+      sinceMs: 0,
+      codexAccountKey: "codex@example.com",
+      codexAccountLabel: "codex@example.com",
+      batchLimit: 2,
+    });
+    expect(first.nextWatermarkMs).toBe(t - 1);
+
+    const second = readPaseoQuotaHistory({
+      dbPath,
+      sinceMs: first.nextWatermarkMs!,
+      codexAccountKey: "codex@example.com",
+      codexAccountLabel: "codex@example.com",
+      batchLimit: 2,
+    });
+    expect(second.snapshots.map((s) => s.windowId).sort()).toEqual(["w1", "w2", "w3"]);
+    expect(second.nextWatermarkMs).toBe(t);
+  });
+
+  it("enriches bare Antigravity reports and generic history rows with the default consumer OAuth email", async () => {
+    const dataDir = makeTmpDir();
+    const tokenDir = NodePath.join(dataDir, ".gemini", "antigravity-cli");
+    NodeFS.mkdirSync(tokenDir, { recursive: true });
+    NodeFS.writeFileSync(
+      NodePath.join(tokenDir, "antigravity-oauth-token"),
+      JSON.stringify({ auth_method: "consumer", id_token_email: "User@Example.COM" }),
+    );
+
+    const dbPath = NodePath.join(dataDir, "quota-history.sqlite");
+    const db = new DatabaseSync(dbPath);
+    db.exec(`
+      CREATE TABLE quota_snapshots (
+        provider TEXT NOT NULL,
+        account_key TEXT NOT NULL,
+        window_id TEXT NOT NULL,
+        captured_at_ms INTEGER NOT NULL,
+        account_label TEXT,
+        plan_label TEXT,
+        window_label TEXT NOT NULL,
+        duration_seconds INTEGER,
+        used_pct REAL NOT NULL,
+        remaining_pct REAL NOT NULL,
+        resets_at_ms INTEGER,
+        source TEXT NOT NULL
+      );
+    `);
+    db.prepare(`INSERT INTO quota_snapshots VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+      "antigravity",
+      "antigravity",
+      "3p-weekly",
+      Date.parse("2026-12-20T08:00:00.000Z"),
+      "Antigravity",
+      null,
+      "Claude and GPT · Weekly",
+      604800,
+      10,
+      90,
+      null,
+      "paseo",
+    );
+    db.close();
+
+    const sent: IngestPayload[] = [];
+    const hub = {
+      ingest: async (p: IngestPayload) => {
+        sent.push(p);
+        return {
+          accepted: true,
+          stale: false,
+          machineId: p.machineId,
+          seq: p.seq,
+          hubSchemaVersion: 2,
+          usageBucketsReplaced: 0,
+          activityBucketsReplaced: 0,
+          quotaSnapshotsRecorded: p.quotaSnapshots.length,
+          resetsDetected: 0,
+        };
+      },
+      acquireLease: async () => ({ granted: false, expiresAtMs: 0 }),
+    } as unknown as HubClient;
+    const usageService = {
+      readSummary: async () => ({
+        generatedAt: "2026-12-21T15:00:00.000Z",
+        since: "2026-12-21T00:00:00.000Z",
+        until: "2026-12-21T16:00:00.000Z",
+        resolution: "hour",
+        timeZone: "UTC",
+        buckets: [],
+        activityBuckets: [],
+        sources: [{ provider: "antigravity", status: "ok", sessions: 0, scannedFiles: 0 }],
+        pricingVersion: "2026-04-01",
+      }),
+      flush: async () => {},
+    } as unknown as UsageService;
+
+    const stateStore = new AgentStateStore(dataDir, "test-pc");
+    stateStore.markBackfilled("2026-12-20T00:00:00.000Z", 2);
+    const collector = new AgentCollector({
+      hubClient: hub,
+      stateStore,
+      dataDir,
+      home: dataDir,
+      environment: {},
+      usageService,
+      paseoQuotaHistoryDbPath: dbPath,
+      readUsageReports: async () => [
+        {
+          id: "antigravity:bare",
+          sourceId: "antigravity",
+          sourceLabel: "Antigravity",
+          account: {},
+          fetchedAt: "2026-12-21T15:00:00.000Z",
+          report: {
+            status: "available",
+            windows: [
+              {
+                id: "3p-weekly",
+                label: "Claude and GPT · Weekly",
+                usedPct: 30,
+                remainingPct: 70,
+                durationSeconds: 604800,
+              },
+            ],
+          },
+        },
+      ],
+      now: () => Date.parse("2026-12-21T15:00:00.000Z"),
+    });
+
+    await collector.collectOnce();
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.limits?.[0]?.displayName).toBe("Antigravity (user@example.com)");
+    expect(sent[0]!.quotaSnapshots.every((s) => s.accountKey === "user@example.com")).toBe(true);
+    expect(sent[0]!.quotaSnapshots).toHaveLength(2);
   });
 });

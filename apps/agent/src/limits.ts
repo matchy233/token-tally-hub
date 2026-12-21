@@ -1,4 +1,6 @@
 import { execFile } from "node:child_process";
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
 import { promisify } from "node:util";
 import { LimitsReadingSchema, type LimitsReading } from "@token-tally/protocol";
 
@@ -6,6 +8,37 @@ const execFileAsync = promisify(execFile);
 const TIMEOUT_MS = 30_000;
 const MAX_BUFFER = 16 * 1024 * 1024;
 const UNSAFE_SHELL_CHARS = /["%\r\n]/;
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+$/;
+
+// Sync: paseo-token-tally/server/resetCredits/antigravityLimits.ts parseAntigravityTokenEmail.
+export function readDefaultAntigravityEmail(home: string): string | null {
+  try {
+    const raw = NodeFS.readFileSync(
+      NodePath.join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token"),
+      "utf-8",
+    );
+    const parsed = asRecord(JSON.parse(raw));
+    if (parsed?.["auth_method"] !== "consumer") return null;
+    const email = text(parsed["id_token_email"])?.trim().toLowerCase() ?? "";
+    return EMAIL_PATTERN.test(email) ? email : null;
+  } catch {
+    return null;
+  }
+}
+
+export function enrichAntigravityUsageReports(
+  reports: readonly unknown[],
+  defaultEmail: string | null,
+): unknown[] {
+  if (!defaultEmail) return [...reports];
+  return reports.map((entry) => {
+    const raw = asRecord(entry);
+    if (!raw || raw["sourceId"] !== "antigravity") return entry;
+    const account = asRecord(raw["account"]);
+    if (text(account?.["label"])) return entry;
+    return { ...raw, account: { ...(account ?? {}), label: defaultEmail } };
+  });
+}
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   return typeof value === "object" && value !== null && !Array.isArray(value)

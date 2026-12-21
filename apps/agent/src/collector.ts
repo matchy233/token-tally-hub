@@ -44,7 +44,16 @@ import {
   resolveCodexIdentity,
   resolveCursorAccountId,
 } from "./identity.js";
-import { limitsFromUsageReports, readUsageReportsViaPaseoCli } from "./limits.js";
+import {
+  enrichAntigravityUsageReports,
+  limitsFromUsageReports,
+  readDefaultAntigravityEmail,
+  readUsageReportsViaPaseoCli,
+} from "./limits.js";
+import {
+  defaultPaseoQuotaHistoryDbPath,
+  readPaseoQuotaHistory,
+} from "./paseoQuotaHistory.js";
 import type { AgentStateStore } from "./state.js";
 import packageJson from "../package.json" with { type: "json" };
 
@@ -95,6 +104,10 @@ export interface AgentCollectorConfig {
   readonly openCodexRpc?: OpenCodexRpc;
   /** Reads this machine's account usage reports; `paseo usage --json` when absent. */
   readonly readUsageReports?: () => Promise<readonly unknown[] | null>;
+  /** Override path to the local Paseo Token Tally quota-history.sqlite database. */
+  readonly paseoQuotaHistoryDbPath?: string;
+  /** Maximum rows synced per tick from quota-history.sqlite (default 5000). */
+  readonly quotaHistoryBatchLimit?: number;
 }
 
 const UTC_HOUR = /^\d{4}-\d{2}-\d{2}T\d{2}$/;
@@ -180,6 +193,20 @@ function sanitizeProjects(
   return merged;
 }
 
+function dedupeQuotaSnapshotsInPlace(snapshots: QuotaSnapshotInput[]): void {
+  const seen = new Set<string>();
+  let write = 0;
+  for (let i = 0; i < snapshots.length; i += 1) {
+    const s = snapshots[i]!;
+    const key = `${s.provider}\0${s.accountKey.trim().toLowerCase()}\0${s.windowId}\0${Math.round(s.capturedAtMs)}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    snapshots[write] = s;
+    write += 1;
+  }
+  snapshots.length = write;
+}
+
 function buildHourChunks(
   sinceMs: number,
   untilMs: number,
@@ -218,6 +245,8 @@ export class AgentCollector {
   private readonly logger: Pick<Console, "log" | "warn" | "error">;
   private readonly openCodexRpc: OpenCodexRpc;
   private readonly readUsageReports: () => Promise<readonly unknown[] | null>;
+  private readonly paseoQuotaHistoryDbPath: string;
+  private readonly quotaHistoryBatchLimit?: number;
   private readonly backoff = new BackoffTracker();
 
   constructor(config: AgentCollectorConfig) {
@@ -237,6 +266,10 @@ export class AgentCollector {
     this.logger = config.logger ?? console;
     this.openCodexRpc = config.openCodexRpc ?? defaultOpenCodexRpc;
     this.readUsageReports = config.readUsageReports ?? (() => readUsageReportsViaPaseoCli(this.environment));
+    this.paseoQuotaHistoryDbPath =
+      config.paseoQuotaHistoryDbPath ??
+      defaultPaseoQuotaHistoryDbPath(this.environment, this.home);
+    this.quotaHistoryBatchLimit = config.quotaHistoryBatchLimit;
 
     this.usageService =
       config.usageService ??
@@ -489,15 +522,28 @@ export class AgentCollector {
     let limits: LimitsReading[] | null = null;
     const quotaSnapshots: QuotaSnapshotInput[] = [];
     const creditRedemptions: CreditRedemptionInput[] = [];
+    let quotaHistoryWatermarkMs: number | null = null;
 
     if (includeRealtimeExtras) {
-      const usageReports = await this.readUsageReports().catch(() => null);
+      const defaultAntigravityEmail = readDefaultAntigravityEmail(this.home);
+      const rawReports = await this.readUsageReports().catch(() => null);
+      const usageReports = rawReports
+        ? enrichAntigravityUsageReports(rawReports, defaultAntigravityEmail)
+        : null;
       limits = usageReports ? limitsFromUsageReports(usageReports) : null;
       // Sync: the plugin records every pushed usage report this way (shared/contracts/quotaSnapshots.ts).
       for (const report of usageReports ?? []) {
         quotaSnapshots.push(...usageReportToQuotaSnapshots(report));
       }
-      await this.collectQuotaSnapshots(machineId, nowMs, passiveCodexDays, quotaSnapshots);
+      quotaHistoryWatermarkMs = await this.collectQuotaSnapshots(
+        machineId,
+        nowMs,
+        passiveCodexDays,
+        quotaSnapshots,
+        creditRedemptions,
+        defaultAntigravityEmail,
+      );
+      dedupeQuotaSnapshotsInPlace(quotaSnapshots);
     }
 
     const seq = this.stateStore.nextSeq();
@@ -532,6 +578,9 @@ export class AgentCollector {
     try {
       const response = await this.hubClient.ingest(payload);
       this.backoff.recordSuccess("hub:ingest");
+      if (response.accepted && !response.stale && quotaHistoryWatermarkMs !== null) {
+        this.stateStore.markQuotaHistorySynced(quotaHistoryWatermarkMs);
+      }
       return {
         response,
         hasIncomplete,
@@ -572,9 +621,25 @@ export class AgentCollector {
     nowMs: number,
     passiveCodexDays: number,
     quotaSnapshots: QuotaSnapshotInput[],
-  ): Promise<void> {
+    creditRedemptions: CreditRedemptionInput[],
+    defaultAntigravityEmail: string | null,
+  ): Promise<number | null> {
     const codexDirs = codexDirectories(this.environment, this.home);
     const codexIdentity = await resolveCodexIdentity({ codexDirs, machineId });
+
+    const historySinceMs =
+      this.stateStore.get().quotaHistoryWatermarkMs ??
+      nowMs - Math.max(this.backfillDays, this.upgradeBackfillDays) * DAY_MS;
+    const pluginHistory = readPaseoQuotaHistory({
+      dbPath: this.paseoQuotaHistoryDbPath,
+      sinceMs: historySinceMs,
+      codexAccountKey: codexIdentity.accountKey,
+      codexAccountLabel: codexIdentity.accountLabel,
+      antigravityAccountEmail: defaultAntigravityEmail,
+      batchLimit: this.quotaHistoryBatchLimit,
+    });
+    quotaSnapshots.push(...pluginHistory.snapshots);
+    creditRedemptions.push(...pluginHistory.creditRedemptions);
 
     // Passive Codex rollout scanning (local read-only, zero network calls).
     try {
@@ -605,6 +670,8 @@ export class AgentCollector {
     if (this.pollClaudeQuota) {
       await this.tryPollClaudeQuotas(machineId, nowMs, quotaSnapshots);
     }
+
+    return pluginHistory.nextWatermarkMs;
   }
 
   private async tryPollCodexQuota(

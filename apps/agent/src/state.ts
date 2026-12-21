@@ -8,6 +8,7 @@ export interface AgentState {
   readonly lastSeq: number;
   readonly backfilledAt?: string;
   readonly backfillVersion?: number;
+  readonly quotaHistoryWatermarkMs?: number;
 }
 
 export function defaultAgentDataDir(home: string = NodeOS.homedir()): string {
@@ -53,11 +54,18 @@ export class AgentStateStore {
         raw.backfillVersion > 0
           ? raw.backfillVersion
           : undefined;
+      const quotaHistoryWatermarkMs =
+        typeof raw.quotaHistoryWatermarkMs === "number" &&
+        Number.isFinite(raw.quotaHistoryWatermarkMs) &&
+        raw.quotaHistoryWatermarkMs > 0
+          ? Math.round(raw.quotaHistoryWatermarkMs)
+          : undefined;
       const state: AgentState = {
         machineId: sanitizeMachineId(machineId),
         lastSeq,
         ...(typeof raw.backfilledAt === "string" ? { backfilledAt: raw.backfilledAt } : {}),
         ...(backfillVersion !== undefined ? { backfillVersion } : {}),
+        ...(quotaHistoryWatermarkMs !== undefined ? { quotaHistoryWatermarkMs } : {}),
       };
       this.persist(state);
       return state;
@@ -102,6 +110,23 @@ export class AgentStateStore {
       ...this.state,
       backfilledAt: isoTimestamp,
       ...(version !== undefined ? { backfillVersion: version } : {}),
+    };
+    this.state = next;
+    this.persist(next);
+  }
+
+  markQuotaHistorySynced(watermarkMs: number): void {
+    const rounded = Math.round(watermarkMs);
+    if (!Number.isFinite(rounded) || rounded <= 0) return;
+    if (
+      this.state.quotaHistoryWatermarkMs !== undefined &&
+      rounded <= this.state.quotaHistoryWatermarkMs
+    ) {
+      return;
+    }
+    const next: AgentState = {
+      ...this.state,
+      quotaHistoryWatermarkMs: rounded,
     };
     this.state = next;
     this.persist(next);
