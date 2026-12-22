@@ -2,6 +2,32 @@ import type { PluginTheme } from "./shims/paseoCore.js";
 
 export type ThemePreference = "system" | "dark" | "light";
 
+export const THEME_OPTIONS = [
+  { value: "system", label: "System", icon: "Monitor" },
+  { value: "light", label: "Light", icon: "Sun" },
+  { value: "dark", label: "Dark", icon: "Moon" },
+] as const satisfies readonly {
+  readonly value: ThemePreference;
+  readonly label: string;
+  readonly icon: "Monitor" | "Sun" | "Moon";
+}[];
+
+export function resolveThemePreference(
+  saved: ThemePreference,
+  queryOverride: string | null,
+): ThemePreference {
+  if (queryOverride === "dark" || queryOverride === "light") return queryOverride;
+  return saved;
+}
+
+export function stripThemeQueryParam(search: string): string {
+  const params = new URLSearchParams(search);
+  if (!params.has("theme")) return search;
+  params.delete("theme");
+  const next = params.toString();
+  return next ? `?${next}` : "";
+}
+
 // Sync: Matchy brand palette, shared with matchy.bio and styles.css.
 export const DARK_THEME: PluginTheme = {
   mode: "dark",

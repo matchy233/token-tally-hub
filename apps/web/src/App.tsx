@@ -1,7 +1,12 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { useEffect, useMemo, useState } from "react";
 import { loadWebSettings, saveWebSettings, type WebSettings } from "./settings.js";
-import { applyThemeCssVars, resolveTheme, type ThemePreference } from "./theme.js";
+import {
+  applyThemeCssVars,
+  resolveTheme,
+  resolveThemePreference,
+  stripThemeQueryParam,
+} from "./theme.js";
 import { UsagePage } from "./UsagePage.js";
 import { WidgetPage } from "./WidgetPage.js";
 
@@ -17,16 +22,15 @@ const queryClient = new QueryClient();
 export function App() {
   const [settings, setSettings] = useState<WebSettings>(() => loadWebSettings());
   const [pathname, setPathname] = useState<string>(() => window.location.pathname);
+  const [search, setSearch] = useState<string>(() => window.location.search);
   const [systemTick, setSystemTick] = useState(0);
   const [hostBridgeTick, setHostBridgeTick] = useState(0);
 
-  const searchParams = useMemo(() => new URLSearchParams(window.location.search), [pathname]);
+  const searchParams = useMemo(() => new URLSearchParams(search), [search]);
   const isWidget = pathname.startsWith("/widget");
   const transparent = isWidget && searchParams.get("transparent") === "1";
 
-  const themeOverride = searchParams.get("theme");
-  const effectivePref: ThemePreference =
-    themeOverride === "dark" || themeOverride === "light" ? themeOverride : settings.theme;
+  const effectivePref = resolveThemePreference(settings.theme, searchParams.get("theme"));
 
   const theme = useMemo(
     () => resolveTheme(effectivePref),
@@ -48,7 +52,10 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    const onPopState = () => setPathname(window.location.pathname);
+    const onPopState = () => {
+      setPathname(window.location.pathname);
+      setSearch(window.location.search);
+    };
     const onHostConfig = () => setHostBridgeTick((n) => n + 1);
     window.addEventListener("popstate", onPopState);
     window.addEventListener("token-tally:widget-config", onHostConfig);
@@ -59,8 +66,19 @@ export function App() {
   }, []);
 
   const updateSettings = (next: WebSettings) => {
+    if (!isWidget && next.theme !== settings.theme && searchParams.has("theme")) {
+      const cleanedSearch = stripThemeQueryParam(search);
+      window.history.replaceState({}, "", `${pathname}${cleanedSearch}${window.location.hash}`);
+      setSearch(cleanedSearch);
+    }
     setSettings(next);
     saveWebSettings(next);
+  };
+
+  const navigate = (to: string) => {
+    window.history.pushState({}, "", to);
+    setPathname(window.location.pathname);
+    setSearch(window.location.search);
   };
 
   if (isWidget) {
@@ -90,7 +108,12 @@ export function App() {
 
   return (
     <QueryClientProvider client={queryClient}>
-      <UsagePage theme={theme} settings={settings} onUpdateSettings={updateSettings} />
+      <UsagePage
+        theme={theme}
+        settings={settings}
+        onUpdateSettings={updateSettings}
+        onOpenWidget={() => navigate("/widget")}
+      />
     </QueryClientProvider>
   );
 }

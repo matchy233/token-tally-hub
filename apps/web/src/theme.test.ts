@@ -1,5 +1,11 @@
 import { describe, expect, it } from "bun:test";
-import { DARK_THEME, LIGHT_THEME, resolveTheme } from "./theme.js";
+import {
+  DARK_THEME,
+  LIGHT_THEME,
+  resolveTheme,
+  resolveThemePreference,
+  stripThemeQueryParam,
+} from "./theme.js";
 
 function relativeLuminance(hex: string): number {
   const match = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(hex);
@@ -68,5 +74,16 @@ describe("Web theme palette alignment and contrast", () => {
     expect(resolveTheme("dark")).toBe(DARK_THEME);
     expect(resolveTheme("light")).toBe(LIGHT_THEME);
     expect(resolveTheme("system")).toBe(DARK_THEME);
+  });
+
+  it("applies valid query overrides and strips theme query param when switching manually", () => {
+    expect(resolveThemePreference("system", "light")).toBe("light");
+    expect(resolveThemePreference("light", "dark")).toBe("dark");
+    expect(resolveThemePreference("light", "invalid")).toBe("light");
+    expect(resolveThemePreference("dark", null)).toBe("dark");
+
+    expect(stripThemeQueryParam("?theme=dark")).toBe("");
+    expect(stripThemeQueryParam("?theme=light&transparent=1")).toBe("?transparent=1");
+    expect(stripThemeQueryParam("?foo=bar")).toBe("?foo=bar");
   });
 });

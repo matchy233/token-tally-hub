@@ -1,7 +1,8 @@
 import { createHubClient } from "@token-tally/hub-client";
 import { useQuery } from "@tanstack/react-query";
 import { UsageBackendContext, UsageScreen } from "paseo-token-tally/ui";
-import { useEffect, useMemo, useState } from "react";
+import { type ReactNode, useEffect, useMemo, useState } from "react";
+import { HubHeader } from "./HubHeader.js";
 import { hubUsageBackend } from "./hubBackend.js";
 import { resolveEffectiveHubUrl, type WebSettings } from "./settings.js";
 import type { PluginTheme } from "./shims/paseoCore.js";
@@ -108,10 +109,12 @@ export function UsagePage({
   theme,
   settings,
   onUpdateSettings,
+  onOpenWidget,
 }: {
   readonly theme: PluginTheme;
   readonly settings: WebSettings;
   readonly onUpdateSettings: (next: WebSettings) => void;
+  readonly onOpenWidget: () => void;
 }) {
   const compact = useCompact();
   const client = useMemo(
@@ -134,22 +137,48 @@ export function UsagePage({
   );
   const layout = useMemo(() => ({ compact, platform: "web" }), [compact]);
 
+  const header = (
+    <HubHeader
+      theme={theme}
+      compact={compact}
+      settings={settings}
+      onUpdateSettings={onUpdateSettings}
+      onOpenWidget={onOpenWidget}
+    />
+  );
+
+  let body: ReactNode;
   if (machines.error) {
-    return (
-      <ConnectionForm
-        theme={theme}
-        settings={settings}
-        message={machines.error.message}
-        onSave={onUpdateSettings}
-      />
+    body = (
+      <div style={{ flex: 1, minHeight: 0, overflow: "auto" }}>
+        <ConnectionForm
+          theme={theme}
+          settings={settings}
+          message={machines.error.message}
+          onSave={onUpdateSettings}
+        />
+      </div>
+    );
+  } else if (!backend) {
+    body = (
+      <div style={{ flex: 1, minHeight: 0, overflow: "auto" }}>
+        <LoadingScreen theme={theme} />
+      </div>
+    );
+  } else {
+    body = (
+      <UsageBackendContext.Provider value={backend}>
+        <div style={{ flex: 1, minHeight: 0, overflow: "hidden", display: "flex", flexDirection: "column" }}>
+          <UsageScreen theme={theme} layout={layout} host={HOST} openScreen={() => {}} params={NO_PARAMS} />
+        </div>
+      </UsageBackendContext.Provider>
     );
   }
-  if (!backend) return <LoadingScreen theme={theme} />;
+
   return (
-    <UsageBackendContext.Provider value={backend}>
-      <div style={{ height: "100dvh", overflow: "hidden", display: "flex", flexDirection: "column" }}>
-        <UsageScreen theme={theme} layout={layout} host={HOST} openScreen={() => {}} params={NO_PARAMS} />
-      </div>
-    </UsageBackendContext.Provider>
+    <div style={{ height: "100dvh", overflow: "hidden", display: "flex", flexDirection: "column" }}>
+      {header}
+      {body}
+    </div>
   );
 }
