@@ -72,4 +72,4 @@ Docker Compose binds `127.0.0.1:8787:8787` on the host by default; place behind 
 
 ## License
 
-The logo files (`assets/icon.png`, `apps/web/public/icons/*`) are licensed under CC BY-NC-ND 4.0 to the extent copyrightable; see [`assets/LICENSE-logo.md`](assets/LICENSE-logo.md). This does not cover the source code or grant any trademark rights.
+The logo files (`assets/icon.png`, `apps/web/public/icons/*`) are licensed under CC BY-NC-ND 4.0 to the extent copyrightable; see [`assets/LICENSE-logo.md`](assets/LICENSE-logo.md). The source code is licensed under the [MIT License](LICENSE). The logo license grants no trademark rights.

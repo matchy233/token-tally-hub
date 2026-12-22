@@ -14,5 +14,5 @@ Copyright (c) 2026 Matchy.
 The Token Tally name and logo are also used as identifiers of this project. This
 license grants no trademark rights; all trademark rights are reserved.
 
-The repository's source code is not covered by this license; it is governed by the
-repository's own license terms.
+The repository's source code is not covered by this license; it is licensed under
+the MIT License (see `LICENSE` at the repository root).
