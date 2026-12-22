@@ -69,3 +69,7 @@ Docker Compose binds `127.0.0.1:8787:8787` on the host by default; place behind 
 
 - **Windows (BeWidgets `.wpkg`)**: see [`apps/widget-win/README.md`](apps/widget-win/README.md) (requires `.NET 8 SDK`, WinUI 3 unpackaged build, then BeWidgets Widget Packager).
 - **macOS (`WidgetKit`)**: see [`apps/widget-macos/README.md`](apps/widget-macos/README.md) (requires macOS 14+ & Xcode 15+; `xcodegen generate`).
+
+## License
+
+The logo files (`assets/icon.png`, `apps/web/public/icons/*`) are licensed under CC BY-NC-ND 4.0 to the extent copyrightable; see [`assets/LICENSE-logo.md`](assets/LICENSE-logo.md). This does not cover the source code or grant any trademark rights.
