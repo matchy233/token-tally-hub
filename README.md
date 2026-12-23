@@ -1,6 +1,6 @@
 # Token Tally Hub
 
-Self-hosted multi-machine usage, cost, tool/MCP/skill/subagent activity, and plan quota history hub for coding agents (Claude Code, Codex, Cursor, OpenCode, Antigravity, Grok, Pi, Muse).
+Self-hosted multi-machine usage, cost, tool/MCP/skill/subagent activity, and plan quota history hub for coding agents (Claude Code, Codex, Cursor, OpenCode, Antigravity, Grok, Pi, Muse, GitHub Copilot, OMP, Kilo Code).
 
 ## Architecture
 

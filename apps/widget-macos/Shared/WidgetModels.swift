@@ -119,6 +119,13 @@ public enum WidgetFormatters {
         case "codex": return "Codex"
         case "cursor": return "Cursor"
         case "opencode": return "OpenCode"
+        case "antigravity": return "Antigravity"
+        case "grok": return "Grok Build"
+        case "pi": return "Pi"
+        case "muse": return "Muse Code"
+        case "copilot": return "GitHub Copilot"
+        case "omp": return "OMP"
+        case "kilo": return "Kilo Code"
         case "gemini": return "Gemini"
         default: return provider.capitalized
         }

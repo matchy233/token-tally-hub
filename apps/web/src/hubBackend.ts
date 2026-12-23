@@ -29,6 +29,9 @@ const PROVIDER_LABELS: Record<UsageProvider, string> = {
   antigravity: "Antigravity",
   pi: "Pi",
   muse: "Muse Code",
+  copilot: "GitHub Copilot",
+  omp: "OMP",
+  kilo: "Kilo Code",
 };
 
 function retentionSettings(retentionDays: number): SettingsTransport {

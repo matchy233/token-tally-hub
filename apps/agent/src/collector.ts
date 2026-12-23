@@ -34,7 +34,7 @@ import {
   type SessionHours,
   type UploadedAgent,
   type QuotaSnapshotInput,
-  type UsageProvider,
+  UsageProvider,
   type UtcActivityBucket,
   type UtcUsageBucket,
 } from "@token-tally/protocol";
@@ -66,16 +66,21 @@ export const BACKFILL_SCHEMA_VERSION = HUB_SCHEMA_VERSION;
 export const MAX_BACKFILL_CHUNK_DAYS = 30;
 export const DEFAULT_UPGRADE_BACKFILL_DAYS = 180;
 
-const ALL_PROVIDERS: readonly UsageProvider[] = [
-  "claude",
-  "codex",
-  "antigravity",
-  "pi",
-  "grok",
-  "muse",
-  "opencode",
-  "cursor",
-];
+const ALL_PROVIDERS: readonly UsageProvider[] = UsageProvider.options;
+
+function readMacKeychain(service: string): Promise<string | null> {
+  if (process.platform !== "darwin") return Promise.resolve(null);
+  return new Promise((resolve) => {
+    NodeChildProcess.execFile(
+      "/usr/bin/security",
+      ["find-generic-password", "-s", service, "-w"],
+      { timeout: 10_000, encoding: "utf8" },
+      (error, stdout) => {
+        resolve(error ? null : stdout);
+      },
+    );
+  });
+}
 
 export interface AgentCollectorConfig {
   readonly hubClient: HubClient;
@@ -729,6 +734,7 @@ export class AgentCollector {
             return null;
           }
         },
+        readKeychain: readMacKeychain,
         fetch: globalThis.fetch,
       });
       for (const login of logins) {
