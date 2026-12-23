@@ -1431,4 +1431,66 @@ describe("Hub HTTP server split-token auth & end-to-end client", () => {
       store.close();
     }
   });
+
+  it("suppresses stale generic quotaSeries in queryWidget once named accounts exist for that provider", () => {
+    const store = new HubStore({ dbPath: ":memory:", retentionDays: 180 });
+    try {
+      const nowMs = Date.parse("2026-12-23T21:00:00.000Z");
+      store.ingest(
+        makeIngest({
+          seq: 1,
+          quotaSnapshots: [
+            {
+              provider: "antigravity",
+              accountKey: "antigravity",
+              accountLabel: "Antigravity",
+              planLabel: null,
+              windowId: "gemini-weekly",
+              windowLabel: "Gemini · Weekly",
+              remainingPct: 43,
+              resetsAtMs: null,
+              durationSeconds: 604800,
+              capturedAtMs: Date.parse("2026-12-23T01:33:11.000Z"),
+              source: "usage_report",
+            },
+            {
+              provider: "antigravity",
+              accountKey: "alice@example.com",
+              accountLabel: "alice@example.com",
+              planLabel: null,
+              windowId: "gemini-weekly",
+              windowLabel: "Gemini · Weekly",
+              remainingPct: 42,
+              resetsAtMs: null,
+              durationSeconds: 604800,
+              capturedAtMs: Date.parse("2026-12-23T18:48:53.000Z"),
+              source: "usage_report",
+            },
+            {
+              provider: "codex",
+              accountKey: "codex-passive",
+              accountLabel: "Codex",
+              planLabel: null,
+              windowId: "5h",
+              windowLabel: "5h",
+              remainingPct: 80,
+              resetsAtMs: null,
+              durationSeconds: 18000,
+              capturedAtMs: Date.parse("2026-12-23T18:48:53.000Z"),
+              source: "codex_passive",
+            },
+          ],
+        }),
+        nowMs,
+      );
+
+      const widget = store.queryWidget({ tz: "UTC", quotaDays: 7 }, nowMs);
+      expect(widget.quotaSeries.map((s) => [s.provider, s.accountKey])).toEqual([
+        ["antigravity", "alice@example.com"],
+        ["codex", "codex-passive"],
+      ]);
+    } finally {
+      store.close();
+    }
+  });
 });

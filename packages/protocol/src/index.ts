@@ -498,3 +498,29 @@ export function sanitizeProjectKey(key: string): string {
   }
   return key;
 }
+
+export function isGenericQuotaAccountKey(provider: UsageProvider, accountKey: string): boolean {
+  const key = accountKey.trim().toLowerCase();
+  return (
+    key === provider ||
+    key === `${provider}-local` ||
+    key === `${provider}-passive` ||
+    key === "default"
+  );
+}
+
+/** Drops stale generic fallback series for any provider that already has named accounts. */
+export function filterSupersededGenericQuotaSeries(
+  series: readonly QuotaWindowSeries[],
+  coveredProviders?: ReadonlySet<UsageProvider>,
+): QuotaWindowSeries[] {
+  const namedProviders = new Set<UsageProvider>(coveredProviders);
+  for (const entry of series) {
+    if (entry.currentRemainingPct !== null && !isGenericQuotaAccountKey(entry.provider, entry.accountKey)) {
+      namedProviders.add(entry.provider);
+    }
+  }
+  return series.filter(
+    (entry) => !(namedProviders.has(entry.provider) && isGenericQuotaAccountKey(entry.provider, entry.accountKey)),
+  );
+}

@@ -1,9 +1,10 @@
 import type { HubClient } from "@token-tally/hub-client";
-import type {
-  LimitsReading as HubLimitsReading,
-  MachinesPayload,
-  QuotaWindowSeries,
-  UsageProvider,
+import {
+  filterSupersededGenericQuotaSeries,
+  type LimitsReading as HubLimitsReading,
+  type MachinesPayload,
+  type QuotaWindowSeries,
+  type UsageProvider,
 } from "@token-tally/protocol";
 import { knownProvider } from "paseo-token-tally/contracts";
 import type {
@@ -113,16 +114,6 @@ function liveAccountKeys(readings: readonly HubLimitsReading[]): ReadonlySet<str
   return keys;
 }
 
-function isGenericFallbackKey(provider: UsageProvider, accountKey: string): boolean {
-  const key = accountKey.trim().toLowerCase();
-  return (
-    key === provider ||
-    key === `${provider}-local` ||
-    key === `${provider}-passive` ||
-    key === "default"
-  );
-}
-
 /** Merges live account readings with history-only accounts from agents that do not upload live limits. */
 export function mergeLimitsReadings(
   live: readonly HubLimitsReading[],
@@ -135,15 +126,10 @@ export function mergeLimitsReadings(
     const provider = knownProvider(reading.providerId);
     if (provider !== null) liveProviders.add(provider);
   }
-  const uncoveredSeries = historySeries.filter((entry) => {
+  const uncoveredSeries = filterSupersededGenericQuotaSeries(historySeries, liveProviders).filter((entry) => {
     const byKey = `${entry.provider}\0${entry.accountKey.trim().toLowerCase()}`;
     const byLabel = `${entry.provider}\0${entry.accountLabel.trim().toLowerCase()}`;
-    if (covered.has(byKey) || covered.has(byLabel)) return false;
-    // Generic keys (e.g. "claude", "codex-passive") attach to live cards via readQuotaHistory instead of spawning extra cards.
-    if (liveProviders.has(entry.provider) && isGenericFallbackKey(entry.provider, entry.accountKey)) {
-      return false;
-    }
-    return true;
+    return !covered.has(byKey) && !covered.has(byLabel);
   });
   const fallback = limitsFromQuotaHistory(uncoveredSeries, nowMs);
   return {

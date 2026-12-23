@@ -242,6 +242,65 @@ describe("hubUsageBackend", () => {
     expect(reading.providers[3]?.windows[0]).toMatchObject({ usedPct: 40, remainingPct: 60 });
   });
 
+  it("drops stale generic history series once named accounts exist for that provider even without live readings", async () => {
+    const listed: MachinesPayload = { retentionDays: 180, machines: [] };
+    const seriesBase = {
+      planLabel: null,
+      windowId: "gemini-weekly",
+      windowLabel: "Gemini · Weekly",
+      durationSeconds: 604800,
+      nextResetAtMs: null,
+      mostRecentResetAtMs: null,
+      mostRecentResetObserved: false,
+      mostRecentResetReason: null,
+      bars: [],
+      resets: [],
+    };
+    const client = makeClient({
+      limits: { now: "2026-12-23T21:00:00.000Z", providers: [] },
+      history: {
+        days: 7,
+        bucketHours: 2,
+        generatedAt: "2026-12-23T21:00:00.000Z",
+        series: [
+          {
+            ...seriesBase,
+            provider: "antigravity",
+            accountKey: "antigravity",
+            accountLabel: "Antigravity",
+            currentRemainingPct: 43,
+            historyThroughMs: Date.parse("2026-12-23T01:33:11.000Z"),
+          },
+          {
+            ...seriesBase,
+            provider: "antigravity",
+            accountKey: "alice@example.com",
+            accountLabel: "alice@example.com",
+            currentRemainingPct: 42,
+            historyThroughMs: Date.parse("2026-12-23T18:48:53.000Z"),
+          },
+          {
+            ...seriesBase,
+            provider: "codex",
+            accountKey: "codex-passive",
+            accountLabel: "Codex",
+            windowId: "5h",
+            windowLabel: "5h",
+            durationSeconds: 18000,
+            currentRemainingPct: 88,
+            historyThroughMs: Date.parse("2026-12-23T18:48:53.000Z"),
+          },
+        ],
+      },
+    });
+
+    const reading = await hubUsageBackend(client, listed).readLimits!();
+    expect(reading.providers.map((p) => [p.providerId, p.displayName])).toEqual([
+      ["antigravity", "Antigravity (alice@example.com)"],
+      ["codex", "Codex"],
+    ]);
+  });
+
   it("summarizes selected machines independently even when the first machine is excluded", async () => {
     const requested: string[] = [];
     const listed: MachinesPayload = {

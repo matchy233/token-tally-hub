@@ -4,6 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import { QuotaHistoryStore } from "paseo-token-tally/quota";
 import {
   HUB_SCHEMA_VERSION,
+  filterSupersededGenericQuotaSeries,
   hasIncompleteSource,
   parseUtcHourBucketMs,
   sanitizeProjectKey,
@@ -1868,7 +1869,7 @@ export class HubStore {
       },
       machinesOnline: machines.filter((m) => m.online).length,
       machinesTotal: machines.length,
-      quotaSeries: quotaHistory.series,
+      quotaSeries: filterSupersededGenericQuotaSeries(quotaHistory.series),
     };
   }
 }
