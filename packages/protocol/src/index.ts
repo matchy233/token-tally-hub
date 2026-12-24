@@ -76,6 +76,11 @@ export const IngestCoverageSchema = z
     untilUtc: z.string().datetime({ offset: true }),
     /** True when the agent scanned the full [sinceUtc, untilUtc) range for all listed providers. */
     complete: z.boolean(),
+    /**
+     * With `complete: false`: also replace an hour that has data, when the upload holds at least as
+     * much of everything stored in it. Older Hubs ignore this and keep the hour.
+     */
+    relabel: z.boolean().optional(),
   })
   .refine((c) => Date.parse(c.untilUtc) > Date.parse(c.sinceUtc), {
     message: "coverage.untilUtc must be strictly after coverage.sinceUtc",
@@ -231,6 +236,8 @@ export const IngestResponseSchema = z.object({
   activityBucketsReplaced: z.number().int().nonnegative(),
   quotaSnapshotsRecorded: z.number().int().nonnegative(),
   resetsDetected: z.number().int().nonnegative(),
+  /** Hours a `relabel` upload would have lowered, so the Hub kept them; absent from older Hubs. */
+  hoursKept: z.number().int().nonnegative().optional(),
   hubSchemaVersion: z.number().int().positive().optional(),
   serverTime: z.string().datetime({ offset: true }),
 });

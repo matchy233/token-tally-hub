@@ -69,6 +69,8 @@ Options:
   --poll-claude-quota         Opt-in to lease-coordinated Claude quota polling (default: off)
   --poll-codex-quota          Opt-in to lease-coordinated Codex CLI quota polling (default: off)
   --once                      Run a single collection cycle and exit
+  --relabel-days <days>       With --once: also label stored usage of this many days with its source.
+                              Hours where local transcripts hold less than the Hub stay unchanged
 `);
     return;
   }
@@ -91,6 +93,10 @@ Options:
   const pollClaudeQuota = flagBool(flags, "poll-claude-quota", process.env["AGENT_POLL_CLAUDE_QUOTA"]);
   const pollCodexQuota = flagBool(flags, "poll-codex-quota", process.env["AGENT_POLL_CODEX_QUOTA"]);
   const runOnce = flagBool(flags, "once");
+  const relabelDays = flags.has("relabel-days") ? flagInt(flags, "relabel-days", undefined, 0) : undefined;
+  if (relabelDays !== undefined && (relabelDays === 0 || !runOnce || flags.has("backfill-days"))) {
+    throw new Error("--relabel-days needs a number of days and --once, and cannot be combined with --backfill-days.");
+  }
 
   const stateStore = new AgentStateStore(dataDir, machineId);
   const hubClient = createHubClient({ baseUrl: hubUrl, token, timeoutMs });
@@ -113,12 +119,16 @@ Options:
   if (runOnce) {
     const res = await collector.collectOnce({
       forceBackfillDays: flags.has("backfill-days") ? backfillDays : undefined,
+      relabelDays,
     });
     await collector.flush();
     if (res.rejectedUploads > 0) throw new Error(rejectedUploadsMessage(res.rejectedUploads));
     console.log(
       `[agent] One-shot sync complete: seq=${res.ingestResponse?.seq ?? "?"}, usageBuckets=${res.usageBucketCount}, activityBuckets=${res.activityBucketCount}, quotaSnapshots=${res.quotaSnapshotCount}`,
     );
+    if (res.relabelHoursKept !== undefined) {
+      console.log(`[agent] Stored usage labelled; ${res.relabelHoursKept} hours kept because local transcripts hold less.`);
+    }
     return;
   }
 

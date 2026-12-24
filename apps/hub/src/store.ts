@@ -42,6 +42,7 @@ import {
   type WidgetProviderShare,
 } from "@token-tally/protocol";
 import { findDuplicates, type Duplicates, type SessionHourRow } from "./dedupe.js";
+import { splitStoredHours } from "./relabel.js";
 import {
   formatBucketInTimeZone,
   resolveRangeWindow,
@@ -547,6 +548,7 @@ export class HubStore {
     let lastSeq = payload.seq;
     let usageBucketsReplaced = 0;
     let activityBucketsReplaced = 0;
+    let hoursKept: number | undefined;
 
     this.db.exec("BEGIN IMMEDIATE");
     try {
@@ -615,6 +617,12 @@ export class HubStore {
           }
         }
 
+        let relabelled: ReadonlySet<string> = new Set();
+        if (!payload.coverage.complete && payload.coverage.relabel) {
+          const cleared = this.clearRelabelledHours(payload, writableProviders, sinceMs, untilMs);
+          relabelled = cleared.usageHours;
+          hoursKept = cleared.kept;
+        }
         usageBucketsReplaced = this.writeUsageBuckets(payload, writableProviders, sinceMs, untilMs);
         activityBucketsReplaced = this.writeActivityBuckets(payload, writableProviders, sinceMs, untilMs);
 
@@ -625,7 +633,7 @@ export class HubStore {
           this.writeProjects(payload.machineId, payload.projects, payload.coverage.complete, nowMs);
         }
         if (payload.sessionHours) {
-          this.writeSessionHours(payload, writableProviders, sinceMs, untilMs);
+          this.writeSessionHours(payload, writableProviders, sinceMs, untilMs, relabelled);
         }
         if (payload.agents) this.upsertAgents(payload.machineId, payload.agents, nowMs);
         if (payload.coverage.complete && payload.limits) {
@@ -663,9 +671,70 @@ export class HubStore {
       activityBucketsReplaced,
       quotaSnapshotsRecorded,
       resetsDetected,
+      ...(hoursKept === undefined ? {} : { hoursKept }),
       hubSchemaVersion: HUB_SCHEMA_VERSION,
       serverTime: new Date(nowMs).toISOString(),
     };
+  }
+
+  /** Empties the hours a relabelling upload may replace; the bucket writes then fill them again. */
+  private clearRelabelledHours(
+    payload: IngestPayload,
+    writableProviders: ReadonlySet<UsageProvider>,
+    sinceMs: number,
+    untilMs: number,
+  ): { readonly usageHours: ReadonlySet<string>; readonly kept: number } {
+    const range = [sinceMs, untilMs, payload.machineId] as const;
+    const hourOf = (row: { readonly provider: string; readonly bucket_utc: string }) => `${row.provider}\0${row.bucket_utc}`;
+    const usage = splitStoredHours(
+      this.loadUsageRows(...range)
+        .filter((r) => writableProviders.has(r.provider))
+        .map((r) => ({
+          hour: hourOf(r),
+          of: `${r.model}\0${r.project}`,
+          agent: r.agent,
+          amounts: [
+            Number(r.records),
+            Number(r.uncached_input_tokens) +
+              Number(r.cached_input_tokens) +
+              Number(r.cache_creation_tokens) +
+              Number(r.output_tokens),
+          ],
+        })),
+      coalesceIngestUsageBuckets(payload.usageBuckets, writableProviders, sinceMs, untilMs).map((b) => ({
+        hour: `${b.provider}\0${b.bucket}`,
+        of: `${b.model}\0${b.project}`,
+        agent: b.agent,
+        amounts: [
+          b.records,
+          b.totals.uncachedInputTokens + b.totals.cachedInputTokens + b.totals.cacheCreationTokens + b.totals.outputTokens,
+        ],
+      })),
+    );
+    const activity = splitStoredHours(
+      this.loadActivityRows(...range)
+        .filter((r) => writableProviders.has(r.provider))
+        .map((r) => ({
+          hour: hourOf(r),
+          of: `${r.project}\0${r.kind}\0${r.namespace}\0${r.name}`,
+          agent: r.agent,
+          amounts: [Number(r.calls)],
+        })),
+      coalesceIngestActivityBuckets(payload.activityBuckets, writableProviders, sinceMs, untilMs).map((a) => ({
+        hour: `${a.provider}\0${a.bucket}`,
+        of: `${a.project}\0${a.kind}\0${a.namespace}\0${a.name}`,
+        agent: a.agent,
+        amounts: [a.calls],
+      })),
+    );
+    for (const [table, hours] of [
+      ["usage_buckets", usage.replaceable],
+      ["activity_buckets", activity.replaceable],
+    ] as const) {
+      const clear = this.db.prepare(`DELETE FROM ${table} WHERE machine_id = ? AND provider = ? AND bucket_utc = ?`);
+      for (const hour of hours) clear.run(payload.machineId, ...(hour.split("\0") as [string, string]));
+    }
+    return { usageHours: usage.replaceable, kept: new Set([...usage.kept, ...activity.kept]).size };
   }
 
   private writeUsageBuckets(
@@ -1019,6 +1088,7 @@ export class HubStore {
     providers: ReadonlySet<UsageProvider>,
     sinceMs: number,
     untilMs: number,
+    relabelled: ReadonlySet<string>,
   ): void {
     if (payload.coverage.complete) {
       const clear = this.db.prepare(
@@ -1026,18 +1096,22 @@ export class HubStore {
       );
       for (const provider of providers) clear.run(payload.machineId, provider, sinceMs, untilMs);
     }
-    const insert = this.db.prepare(`
-      INSERT ${payload.coverage.complete ? "OR REPLACE" : "OR IGNORE"} INTO session_hours (
-        machine_id, provider, bucket_ms, session, attributed, project, agent, inherited
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `);
+    const insertOr = (conflict: "REPLACE" | "IGNORE") =>
+      this.db.prepare(`
+        INSERT OR ${conflict} INTO session_hours (
+          machine_id, provider, bucket_ms, session, attributed, project, agent, inherited
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+    const replace = insertOr("REPLACE");
+    const addMissing = insertOr("IGNORE");
     for (const entry of payload.sessionHours ?? []) {
       if (!providers.has(entry.provider)) continue;
       const { attribution } = entry;
       for (const hour of entry.hours) {
         const bucketMs = parseUtcHourBucketMs(hour);
         if (bucketMs < sinceMs || bucketMs >= untilMs) continue;
-        insert.run(
+        const isNewer = payload.coverage.complete || relabelled.has(`${entry.provider}\0${hour}`);
+        (isNewer ? replace : addMissing).run(
           payload.machineId,
           entry.provider,
           bucketMs,

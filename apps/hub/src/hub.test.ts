@@ -1356,6 +1356,81 @@ describe("Usage sources", () => {
       store.close();
     }
   });
+
+  it("relabels stored hours without lowering anything they hold", () => {
+    const store = new HubStore({ dbPath: ":memory:" });
+    const coverage = { sinceUtc: "2026-12-19T00:00:00.000Z", untilUtc: "2026-12-19T20:00:00.000Z" };
+    const template = makeIngest().usageBuckets[0]!;
+    const rows = (...held: ReadonlyArray<[hour: string, records: number, project: string, agent?: string]>) =>
+      held.map(([hourOfDay, records, project, agent]) => ({
+        ...template,
+        bucket: `2026-12-19T${hourOfDay}`,
+        records,
+        costUsd: records,
+        project,
+        ...(agent ? { agent } : {}),
+      }));
+    const shown = () =>
+      store
+        .queryUsageOverview({ ...window, resolution: "hour" }, nowMs)
+        .buckets.map((b) => [b.bucket.slice(-2), b.source, b.costUsd]);
+    try {
+      store.ingest(
+        makeIngest({
+          coverage: { ...coverage, complete: true },
+          activityBuckets: [],
+          usageBuckets: rows(
+            ["10", 4, "dir:demo"],
+            ["11", 4, "dir:demo"],
+            ["12", 4, "dir:gone"],
+            ["13", 4, "dir:demo", "ag-old"],
+            ["14", 4, "dir:demo"],
+            ["16", 4, "dir:demo", "source:cli"],
+            ["17", 4, "dir:demo", "source:cli"],
+          ),
+        }),
+        nowMs,
+      );
+      const relabel = (seq: number) =>
+        store.ingest(
+          makeIngest({
+            seq,
+            coverage: { ...coverage, complete: false, relabel: true },
+            activityBuckets: [],
+            usageBuckets: rows(
+              ["10", 1, "dir:demo"],
+              ["10", 3, "dir:demo", "source:cli"],
+              ["11", 3, "dir:demo", "source:cli"],
+              ["12", 4, "dir:other", "source:cli"],
+              ["13", 4, "dir:demo", "source:paseo"],
+              ["15", 2, "dir:demo", "source:cli"],
+              ["16", 4, "dir:demo"],
+              ["17", 4, "dir:demo", "source:paseo"],
+            ),
+          }),
+          nowMs,
+        );
+      const expected = [
+        ["10", "unidentified", 1],
+        ["10", "cli", 3],
+        ["11", "unidentified", 4],
+        ["12", "unidentified", 4],
+        ["13", "paseo", 4],
+        ["14", "unidentified", 4],
+        ["15", "cli", 2],
+        ["16", "cli", 4],
+        ["17", "paseo", 4],
+      ];
+      expect(relabel(2).hoursKept).toBe(5);
+      expect(shown()).toEqual(expected);
+      expect(relabel(3).hoursKept).toBe(5);
+      expect(shown()).toEqual(expected);
+      const screen = store.queryMachineUsage({ ...window, machineId: "pc-1" }, nowMs);
+      expect(screen?.buckets.some((b) => b.agent === "ag-old")).toBe(true);
+    } finally {
+      store.close();
+    }
+  });
 });
 
 describe("Hub HTTP server split-token auth & end-to-end client", () => {

@@ -229,6 +229,8 @@ export interface CollectTickResult {
   readonly skippedBackoff?: boolean;
   /** Uploads of this tick the Hub did not store. */
   readonly rejectedUploads: number;
+  /** Hours a relabelling run left as they were, because local transcripts hold less than the Hub. */
+  readonly relabelHoursKept?: number;
   readonly ingestResponse?: IngestResponse;
   readonly usageBucketCount: number;
   readonly activityBucketCount: number;
@@ -316,7 +318,11 @@ export class AgentCollector {
    * Aligns scan window to exact UTC hour boundaries (P1-1 / P1-2), resolves real account
    * identities before requesting quota leases (P1-4), and applies backoff on errors (P1-5).
    */
-  async collectOnce(options?: { readonly forceBackfillDays?: number }): Promise<CollectTickResult> {
+  async collectOnce(options?: {
+    readonly forceBackfillDays?: number;
+    /** Also label the usage the Hub already has from this many days, without lowering any of it. */
+    readonly relabelDays?: number;
+  }): Promise<CollectTickResult> {
     const nowMs = this.now();
     if (!this.backoff.canRun("hub:ingest", nowMs)) {
       return {
@@ -363,8 +369,14 @@ export class AgentCollector {
       rejectedUploads += await this.runUpgradeBackfill(state.machineId, untilMs, lookbackSinceMs, nowMs);
     }
 
+    const relabel =
+      options?.relabelDays === undefined || rejectedUploads > 0
+        ? undefined
+        : await this.relabelHistory(state.machineId, lookbackSinceMs, nowMs, options.relabelDays);
+
     return {
-      rejectedUploads,
+      rejectedUploads: rejectedUploads + (relabel?.rejectedUploads ?? 0),
+      ...(relabel ? { relabelHoursKept: relabel.hoursKept } : {}),
       ingestResponse: normal.response,
       usageBucketCount: normal.usageBucketCount,
       activityBucketCount: normal.activityBucketCount,
@@ -456,12 +468,40 @@ export class AgentCollector {
     return 0;
   }
 
+  private async relabelHistory(
+    machineId: string,
+    untilMs: number,
+    nowMs: number,
+    days: number,
+  ): Promise<{ readonly rejectedUploads: number; readonly hoursKept: number }> {
+    let hoursKept = 0;
+    for (const chunk of buildHourChunks(untilMs - days * DAY_MS, untilMs, MAX_BACKFILL_CHUNK_DAYS * DAY_MS)) {
+      const { response } = await this.collectAndSendSlice({
+        machineId,
+        sinceMs: chunk.sinceMs,
+        untilMs: chunk.untilMs,
+        nowMs,
+        complete: false,
+        relabel: true,
+        includeRealtimeExtras: false,
+        passiveCodexDays: 0,
+      });
+      if (!isStored(response)) return { rejectedUploads: 1, hoursKept };
+      if (response.hoursKept === undefined) {
+        throw new Error("This Hub cannot relabel stored usage; update it first. Nothing it holds was changed.");
+      }
+      hoursKept += response.hoursKept;
+    }
+    return { rejectedUploads: 0, hoursKept };
+  }
+
   private async collectAndSendSlice(params: {
     readonly machineId: string;
     readonly sinceMs: number;
     readonly untilMs: number;
     readonly nowMs: number;
     readonly complete: boolean;
+    readonly relabel?: boolean;
     readonly includeRealtimeExtras: boolean;
     readonly passiveCodexDays: number;
   }): Promise<{
@@ -592,6 +632,7 @@ export class AgentCollector {
         sinceUtc,
         untilUtc,
         complete,
+        ...(params.relabel ? { relabel: true } : {}),
       },
       providers: reportedProviders,
       usageBuckets,
