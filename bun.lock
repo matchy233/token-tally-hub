@@ -11,7 +11,7 @@
     },
     "apps/agent": {
       "name": "@token-tally/agent",
-      "version": "0.5.1",
+      "version": "0.6.0",
       "dependencies": {
         "@token-tally/hub-client": "workspace:*",
         "@token-tally/protocol": "workspace:*",
@@ -21,7 +21,7 @@
     },
     "apps/hub": {
       "name": "@token-tally/hub",
-      "version": "0.5.1",
+      "version": "0.6.0",
       "dependencies": {
         "@token-tally/protocol": "workspace:*",
         "paseo-token-tally": "0.6.0",
@@ -33,7 +33,7 @@
     },
     "apps/web": {
       "name": "@token-tally/web",
-      "version": "0.5.1",
+      "version": "0.6.0",
       "dependencies": {
         "@tanstack/react-query": "5.108.4",
         "@token-tally/hub-client": "workspace:*",
@@ -56,7 +56,7 @@
     },
     "packages/hub-client": {
       "name": "@token-tally/hub-client",
-      "version": "0.5.1",
+      "version": "0.6.0",
       "dependencies": {
         "@token-tally/protocol": "workspace:*",
         "zod": "4.6.7",
@@ -64,7 +64,7 @@
     },
     "packages/protocol": {
       "name": "@token-tally/protocol",
-      "version": "0.5.1",
+      "version": "0.6.0",
       "dependencies": {
         "paseo-token-tally": "0.6.0",
         "zod": "4.6.7",
