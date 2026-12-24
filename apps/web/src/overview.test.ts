@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import type { UsageOverviewBucket } from "@token-tally/protocol";
-import { axisTicks, shapeOverview } from "./overview.js";
+import { shapeOverview } from "./overview.js";
 
 const PERIODS = ["2026-12-21", "2026-12-22", "2026-12-23"];
 const BUCKETS: UsageOverviewBucket[] = [
@@ -58,18 +58,5 @@ describe("shapeOverview", () => {
   it("is empty without usage", () => {
     const view = shapeOverview([], PERIODS, "tokens", "source");
     expect(view).toEqual({ series: [], total: 0, table: { sources: [], rows: [] } });
-  });
-});
-
-describe("axisTicks", () => {
-  it("covers the largest value in at most five round steps", () => {
-    expect(axisTicks(4)).toEqual([0, 1, 2, 3, 4]);
-    expect(axisTicks(16)).toEqual([0, 5, 10, 15, 20]);
-    expect(axisTicks(1000)).toEqual([0, 250, 500, 750, 1000]);
-    expect(axisTicks(0.3)).toEqual([0, 0.1, 0.2, 0.3]);
-  });
-
-  it("still draws an axis when every value is zero", () => {
-    expect(axisTicks(0)).toEqual([0, 1]);
   });
 });

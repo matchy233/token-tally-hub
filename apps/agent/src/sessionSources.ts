@@ -12,7 +12,7 @@ const READ_CONCURRENCY = 16;
 const MAX_PARENT_HOPS = 32;
 
 const SavedDirectory = z.object({ version: z.literal(1), entries: z.array(z.unknown()) });
-const SavedEntry = z.tuple([z.string().min(1), z.looseObject({ id: z.string(), projectRoot: z.string().min(1) })]);
+const SavedEntry = z.tuple([z.string().min(1), z.looseObject({ id: z.string() })]);
 type SavedEntry = z.infer<typeof SavedEntry>;
 
 const SessionRow = z.object({ session_id: z.string().min(1), cwd: z.string().min(1) });
@@ -192,21 +192,15 @@ export class SessionSources {
     const paseoSessions = this.readPaseoSessions();
     const headers = await this.readHeaders();
     const isManaged = await this.managedFolderTest();
-    const roots = [...new Set([...saved.values()].map((agent) => agent.projectRoot))].filter(
-      (root) => NodePath.relative(root, this.home) !== "" && NodeFSSync.existsSync(root),
-    );
 
     const labelled = new Map([...this.labelled].filter(([id]) => !saved.has(id) && !headers.has(id)));
     const add = (sessionId: string, source: LabelledSource, cwd: string) => {
-      const id = sourceAgentId(source);
-      const projectRoot = this.projectRoot(cwd, roots);
-      // A folder someone ran a command in must not become the project of the sessions below it.
-      labelled.set(sessionId, { id, provider: source, cwd, projectRoot, sharesRoot: false });
+      // Null: the entry only names the session, which keeps the project of its own folder.
+      labelled.set(sessionId, { id: sourceAgentId(source), provider: source, cwd, projectRoot: null });
     };
     for (const header of headers.values()) {
       if (saved.has(header.sessionId)) continue;
       const source = this.sourceOf(header, headers, saved, paseoSessions, isManaged);
-      // Without a folder the session belongs to no project, which is what the home folder resolves to.
       if (source) add(header.sessionId, source, header.cwd ? hostPath(header.cwd) : this.home);
     }
     for (const [sessionId, cwd] of paseoSessions) {
@@ -237,11 +231,6 @@ export class SessionSources {
     }
     if (origin.startedBy !== "managed-sdk") return origin.startedBy;
     return origin.cwd && isManaged(hostPath(origin.cwd)) ? "paseo" : null;
-  }
-
-  /** Sync: paseo-token-tally/server/usage/attribution.ts findProject — a label must not move a session's project. */
-  private projectRoot(cwd: string, roots: readonly string[]): string {
-    return roots.filter((root) => isWithin(root, cwd)).sort((a, b) => b.length - a.length)[0] ?? cwd;
   }
 
   private async readDirectory(file: string): Promise<Map<string, SavedEntry[1]>> {

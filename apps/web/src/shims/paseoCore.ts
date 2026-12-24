@@ -1,5 +1,8 @@
 import type { z } from "zod";
 
+/** Sync: @getpaseo/plugin dist/icons.js */
+export const PLUGIN_SVG_ICON_MAX_BYTES = 64 * 1024;
+
 export interface PluginThemeColors {
   readonly surface0: string;
   readonly surface1: string;

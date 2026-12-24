@@ -14,7 +14,7 @@
     "@token-tally/protocol": "workspace:*",
     "@tanstack/react-query": "5.108.4",
     "lucide-react": "^0.511.0",
-    "paseo-token-tally": "0.5.0",
+    "paseo-token-tally": "0.6.0",
     "react": "19.1.0",
     "react-dom": "19.1.0",
     "react-native-web": "0.21.4",

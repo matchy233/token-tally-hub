@@ -70,13 +70,11 @@ export const LIGHT_THEME: PluginTheme = {
   },
 };
 
-const SOURCE_COLORS = {
-  light: { paseo: "#257de0", "t3-code": "#00b894", cli: "#f2a600", desktop: "#ee7fac" },
-  dark: { paseo: "#338ced", "t3-code": "#00a888", cli: "#d28e05", desktop: "#e24d8b" },
-} as const;
+// Same muted range as the plugin's providerColors, checked for colour-blind contrast in SOURCE_ORDER.
+const SOURCE_COLORS = { paseo: "#4478b8", "t3-code": "#c95d84", cli: "#c98d2e", desktop: "#2a9d8f" } as const;
 
 export function sourceColors(theme: PluginTheme): Record<UsageSource, string> {
-  return { ...SOURCE_COLORS[theme.mode], unidentified: theme.colors.foregroundMuted };
+  return { ...SOURCE_COLORS, unidentified: theme.colors.foregroundMuted };
 }
 
 const BROWSER_CHROME = { dark: "#cba6f7", light: "#a67df2" } as const;

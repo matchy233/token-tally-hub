@@ -89,12 +89,3 @@ export function shapeOverview(
     },
   };
 }
-
-/** Round axis values from zero up to at least `max`. */
-export function axisTicks(max: number): number[] {
-  if (max <= 0) return [0, 1];
-  const magnitude = 10 ** Math.floor(Math.log10(max / 4));
-  const step = [1, 2.5, 5, 10].map((factor) => factor * magnitude).find((size) => max / size <= 4) ?? max;
-  const count = Math.ceil(Number((max / step).toFixed(6)));
-  return Array.from({ length: count + 1 }, (_, index) => Number((index * step).toPrecision(12)));
-}
