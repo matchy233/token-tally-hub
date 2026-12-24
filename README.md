@@ -52,7 +52,11 @@ Download the binary for the machine from the [latest release](https://github.com
 token-tally-agent --hub-url https://hub.example.ts.net --token "$HUB_INGEST_TOKEN"
 ```
 
-Add `--once` for a single collection cycle; without it the Agent keeps running (`--interval 120`). The same options can be set with `AGENT_HUB_URL`, `AGENT_INGEST_TOKEN`, and the other `AGENT_*` variables (`--help` lists them). From a checkout, `bun run dev:agent` runs it from source and `bun run compile:agent` builds the binary for the current machine.
+Add `--once` for a single collection cycle; without it the Agent keeps running (`--interval 120`). The same options can be set with `AGENT_HUB_URL`, `AGENT_INGEST_TOKEN`, and the other `AGENT_*` variables (`--help` lists them).
+
+Each upload labels sessions with the app they were started from. Usage stored before that has no label; update the Hub, back up its database, then run the Agent once with `--once --relabel-days <days>` on each machine. Hours for which the local transcripts now hold less than the Hub are kept as they are.
+
+From a checkout, `bun run dev:agent` runs it from source and `bun run compile:agent` builds the binary for the current machine.
 
 ### 3. Docker Compose (Production / Self-Hosted)
 
