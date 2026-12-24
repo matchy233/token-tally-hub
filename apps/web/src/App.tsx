@@ -1,5 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { useEffect, useMemo, useState } from "react";
+import { HubShell } from "./HubShell.js";
 import { loadWebSettings, saveWebSettings, type WebSettings } from "./settings.js";
 import {
   applyThemeCssVars,
@@ -108,12 +109,14 @@ export function App() {
 
   return (
     <QueryClientProvider client={queryClient}>
-      <UsagePage
+      <HubShell
         theme={theme}
         settings={settings}
         onUpdateSettings={updateSettings}
         onOpenWidget={() => navigate("/widget")}
-      />
+      >
+        {(hub) => <UsagePage theme={theme} {...hub} />}
+      </HubShell>
     </QueryClientProvider>
   );
 }
