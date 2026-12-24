@@ -140,7 +140,60 @@ function isPlainLeftClick(event: React.MouseEvent): boolean {
   );
 }
 
+export type HubPage = "usage" | "overview";
+
+export const PAGE_PATHS: Record<HubPage, string> = { usage: "/", overview: "/overview" };
+
+const PAGES = [
+  { page: "usage", label: "Usage", icon: "LineChart" },
+  { page: "overview", label: "Overview", icon: "PieChart" },
+] as const satisfies readonly { readonly page: HubPage; readonly label: string; readonly icon: string }[];
+
+function PageNav({
+  theme,
+  compact,
+  current,
+  onOpen,
+}: {
+  readonly theme: PluginTheme;
+  readonly compact: boolean;
+  readonly current: HubPage;
+  readonly onOpen: (page: HubPage) => void;
+}) {
+  return (
+    <nav className="tt-theme-group" aria-label="Pages">
+      {PAGES.map(({ page, label, icon }) => {
+        const selected = page === current;
+        return (
+          <a
+            key={page}
+            href={PAGE_PATHS[page]}
+            className="tt-theme-btn"
+            aria-current={selected ? "page" : undefined}
+            aria-label={compact ? label : undefined}
+            title={label}
+            onClick={(event) => {
+              if (!isPlainLeftClick(event)) return;
+              event.preventDefault();
+              if (!selected) onOpen(page);
+            }}
+          >
+            <Icon
+              name={icon}
+              size={13}
+              color={selected ? theme.colors.foreground : theme.colors.foregroundMuted}
+            />
+            {!compact ? <span className="tt-theme-label">{label}</span> : null}
+          </a>
+        );
+      })}
+    </nav>
+  );
+}
+
 export interface HubHeaderProps {
+  readonly page: HubPage;
+  readonly onOpenPage: (page: HubPage) => void;
   readonly theme: PluginTheme;
   readonly compact: boolean;
   readonly settings: WebSettings;
@@ -149,6 +202,8 @@ export interface HubHeaderProps {
 }
 
 export function HubHeader({
+  page,
+  onOpenPage,
   theme,
   compact,
   settings,
@@ -196,6 +251,8 @@ export function HubHeader({
         </div>
 
         <div className="tt-header-actions">
+          <PageNav theme={theme} compact={compact} current={page} onOpen={onOpenPage} />
+
           <ThemeSwitcher
             theme={theme}
             compact={compact}

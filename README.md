@@ -8,14 +8,14 @@ Self-hosted multi-machine usage, cost, tool/MCP/skill/subagent activity, and pla
 - **`packages/hub-client`** — Shared typed HTTP client with Bearer auth, AbortSignal timeouts, error classification (`auth` / `rate_limited` / `timeout` / `network`), and Zod response validation.
 - **`apps/hub`** — Bun HTTP server + `node:sqlite` storage (sharing one database with `paseo-token-tally/quota`'s `QuotaHistoryStore`), split ingest/read tokens, timezone-aware aggregation, multi-machine deduplication, periodic retention pruning, and static SPA/PWA hosting.
 - **`apps/agent`** — Standalone multi-machine collector daemon (reusing `paseo-token-tally/core`), UTC hour-aligned snapshots with monotonic `seq`, non-overlapping scheduling, per-account quota lease coordination, and exponential backoff.
-- **`apps/web`** — Installable PWA Web Dashboard (`/`) and embeddable frameless widget view (`/widget`) powered by Vite + `react-native-web` + `paseo-token-tally/ui`.
+- **`apps/web`** — Installable PWA Web Dashboard (`/`), an overview by harness and by the app each session was started from (`/overview`), and an embeddable frameless widget view (`/widget`) powered by Vite + `react-native-web` + `paseo-token-tally/ui`.
 - **`apps/widget-win`** — Native Windows desktop widget plugin for **BeWidgets** (`.NET 8` / `WinUI 3` / `BeWidgets.Widget 1.7.5.24` / `WebView2`), packaged as `.wpkg` to stay pinned on the desktop layer (`Win+D` safe).
 - **`apps/widget-macos`** — Native macOS 14+ **SwiftUI + `WidgetKit`** desktop widget extension + settings companion app for the native macOS Desktop Widget Gallery.
 
 ## Security & Network Policy
 
 - **Loopback by default**: Hub binds `127.0.0.1:8787` by default. Binding a non-loopback address without **both** `HUB_INGEST_TOKEN` and `HUB_READ_TOKEN` refuses to start.
-- **Split tokens**: `HUB_INGEST_TOKEN` grants write access (`/api/v1/ingest`, `/api/v1/lease`); `HUB_READ_TOKEN` grants read-only access (`/api/v1/dashboard`, `/api/v1/quota`, `/api/v1/widget`).
+- **Split tokens**: `HUB_INGEST_TOKEN` grants write access (`/api/v1/ingest`, `/api/v1/lease`); `HUB_READ_TOKEN` grants read-only access (`/api/v1/dashboard`, `/api/v1/usage-overview`, `/api/v1/quota`, `/api/v1/widget`).
 - **Trusted network**: when only a private network such as a tailnet can reach the Hub, set `HUB_AUTH=off` and leave both tokens unset; the Hub then serves and accepts data without tokens. Setting tokens together with `HUB_AUTH=off` is rejected at startup.
 - **Collection behavior**:
   - By default, `apps/agent` only performs local read-only transcript scanning and passive Codex rollout rate-limit extraction—no provider account endpoints are called.
@@ -40,6 +40,7 @@ bun test
 ```bash
 bun run dev:hub
 # Dashboard PWA: http://127.0.0.1:8787/
+# Overview:      http://127.0.0.1:8787/overview
 # Widget view:   http://127.0.0.1:8787/widget?transparent=1
 ```
 

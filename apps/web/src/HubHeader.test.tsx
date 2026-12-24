@@ -7,6 +7,8 @@ describe("HubHeader", () => {
   it("renders brand, Matchy author attribution, repo link, and selected theme radio", () => {
     const html = renderToStaticMarkup(
       <HubHeader
+        page="usage"
+        onOpenPage={() => {}}
         theme={LIGHT_THEME}
         compact={false}
         settings={{ hubUrl: "", readToken: "", theme: "light" }}
@@ -30,6 +32,8 @@ describe("HubHeader", () => {
   it("hides secondary button labels on compact viewports while keeping icon controls accessible", () => {
     const html = renderToStaticMarkup(
       <HubHeader
+        page="usage"
+        onOpenPage={() => {}}
         theme={DARK_THEME}
         compact={true}
         settings={{ hubUrl: "", readToken: "", theme: "dark" }}

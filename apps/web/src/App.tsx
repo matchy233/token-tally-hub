@@ -1,6 +1,8 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { useEffect, useMemo, useState } from "react";
+import { PAGE_PATHS, type HubPage } from "./HubHeader.js";
 import { HubShell } from "./HubShell.js";
+import { OverviewPage } from "./OverviewPage.js";
 import { loadWebSettings, saveWebSettings, type WebSettings } from "./settings.js";
 import {
   applyThemeCssVars,
@@ -107,15 +109,20 @@ export function App() {
     );
   }
 
+  const page: HubPage = pathname.replace(/\/+$/, "") === PAGE_PATHS.overview ? "overview" : "usage";
+  const Page = page === "overview" ? OverviewPage : UsagePage;
+
   return (
     <QueryClientProvider client={queryClient}>
       <HubShell
+        page={page}
+        onOpenPage={(next) => navigate(PAGE_PATHS[next])}
         theme={theme}
         settings={settings}
         onUpdateSettings={updateSettings}
         onOpenWidget={() => navigate("/widget")}
       >
-        {(hub) => <UsagePage theme={theme} {...hub} />}
+        {(hub) => <Page theme={theme} {...hub} />}
       </HubShell>
     </QueryClientProvider>
   );

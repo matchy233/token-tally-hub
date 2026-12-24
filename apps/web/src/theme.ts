@@ -1,3 +1,4 @@
+import type { UsageSource } from "@token-tally/protocol";
 import type { PluginTheme } from "./shims/paseoCore.js";
 
 export type ThemePreference = "system" | "dark" | "light";
@@ -68,6 +69,15 @@ export const LIGHT_THEME: PluginTheme = {
     statusInfo: "#268ae0",
   },
 };
+
+const SOURCE_COLORS = {
+  light: { paseo: "#257de0", "t3-code": "#00b894", cli: "#f2a600", desktop: "#ee7fac" },
+  dark: { paseo: "#338ced", "t3-code": "#00a888", cli: "#d28e05", desktop: "#e24d8b" },
+} as const;
+
+export function sourceColors(theme: PluginTheme): Record<UsageSource, string> {
+  return { ...SOURCE_COLORS[theme.mode], unidentified: theme.colors.foregroundMuted };
+}
 
 const BROWSER_CHROME = { dark: "#cba6f7", light: "#a67df2" } as const;
 
