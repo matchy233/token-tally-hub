@@ -145,6 +145,28 @@ export type SessionHours = z.infer<typeof SessionHoursSchema>;
 export const UploadedAgentSchema = UsageAgent.omit({ sessions: true, childSessions: true });
 export type UploadedAgent = z.infer<typeof UploadedAgentSchema>;
 
+/** The app a session was started from; its harness is the `provider`. */
+export const UsageSource = z.enum(["paseo", "t3-code", "cli", "desktop", "unidentified"]);
+export type UsageSource = z.infer<typeof UsageSource>;
+export type LabelledSource = Exclude<UsageSource, "unidentified">;
+
+const SOURCE_AGENT_PREFIX = "source:";
+
+/** Stands in the agent field for a session no known Paseo agent owns. */
+export function sourceAgentId(source: LabelledSource): string {
+  return `${SOURCE_AGENT_PREFIX}${source}`;
+}
+
+export function isSourceAgent(agent: string): boolean {
+  return agent.startsWith(SOURCE_AGENT_PREFIX);
+}
+
+export function sourceOfAgent(agent: string | null | undefined): UsageSource {
+  if (!agent) return "unidentified";
+  if (!isSourceAgent(agent)) return "paseo";
+  return UsageSource.safeParse(agent.slice(SOURCE_AGENT_PREFIX.length)).data ?? "unidentified";
+}
+
 const LooseRecord = z.record(z.string(), z.unknown());
 
 /** One account's limits as the machine's Paseo reports them (`paseo usage`). */

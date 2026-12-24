@@ -1,7 +1,9 @@
+import { createHash } from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { zstdCompressSync } from "node:zlib";
 import { afterEach, describe, expect, it } from "bun:test";
 import type { UsageService } from "paseo-token-tally/core";
 import type { HubClient } from "@token-tally/hub-client";
@@ -1041,5 +1043,143 @@ describe("Agent uploads for the Hub's Usage screen", () => {
     expect(sent[0]!.limits?.[0]?.displayName).toBe("Antigravity (user@example.com)");
     expect(sent[0]!.quotaSnapshots.every((s) => s.accountKey === "user@example.com")).toBe(true);
     expect(sent[0]!.quotaSnapshots).toHaveLength(2);
+  });
+});
+
+describe("Usage sources", () => {
+  it("labels each session's source without moving its project", async () => {
+    const home = makeTmpDir();
+    const environment = { CODEX_HOME: NodePath.join(home, ".codex"), CLAUDE_CONFIG_DIR: NodePath.join(home, ".claude") };
+    const write = (path: string, text: string | Buffer) => {
+      const file = NodePath.join(home, path);
+      NodeFS.mkdirSync(NodePath.dirname(file), { recursive: true });
+      NodeFS.writeFileSync(file, text);
+    };
+    const folder = (path: string) => {
+      const dir = NodePath.join(home, path);
+      NodeFS.mkdirSync(dir, { recursive: true });
+      return dir;
+    };
+    const lines = (...records: unknown[]) => records.map((r) => `${JSON.stringify(r)}\n`).join("");
+    const app = folder("code/app");
+    const nested = folder("code/app/packages/web");
+    const worktree = folder("worktrees/ab12/fix");
+    write(".paseo/config.json", JSON.stringify({ worktrees: { root: "~/worktrees" } }));
+
+    let minute = 0;
+    const at = () => new Date(Date.parse("2026-12-19T17:00:00.000Z") + (minute += 1) * 60_000).toISOString();
+    const claude = (id: string, cwd: string, entrypoint?: string) => {
+      const timestamp = at();
+      write(
+        `.claude/projects/p/${id}.jsonl`,
+        lines(
+          { type: "summary", summary: "…" },
+          { type: "user", sessionId: id, cwd, timestamp, ...(entrypoint ? { entrypoint } : {}) },
+          {
+            type: "assistant", sessionId: id, cwd, timestamp, requestId: `r-${id}`,
+            message: { id: `m-${id}`, model: "claude-sonnet-5", usage: { input_tokens: 10, output_tokens: 0 } },
+          },
+        ),
+      );
+    };
+    const codex = (id: string, cwd: string, meta: Record<string, unknown>, compress = false) => {
+      const text = lines(
+        { timestamp: at(), type: "session_meta", payload: { id, cwd, ...meta } },
+        { timestamp: at(), type: "turn_context", payload: { model: "gpt-6" } },
+        {
+          timestamp: at(), type: "event_msg",
+          payload: { type: "token_count", info: { last_token_usage: { input_tokens: 10, output_tokens: 0, total_tokens: 10 }, total_token_usage: { input_tokens: 10, output_tokens: 0, total_tokens: 10 } } },
+        },
+      );
+      const path = `.codex/sessions/2026/12/19/rollout-${id}.jsonl`;
+      if (compress) write(`${path}.zst`, zstdCompressSync(text));
+      else write(path, text);
+    };
+    const spawnedBy = (parent: string) => ({ source: { subagent: { thread_spawn: { parent_thread_id: parent } } } });
+
+    claude("c-agent", app, "sdk-cli");
+    claude("c-old", app, "sdk-cli");
+    claude("c-cli", nested, "cli");
+    claude("c-t3", app, "t3-code");
+    claude("c-desktop", app, "claude-desktop");
+    claude("c-worktree", worktree, "sdk-cli");
+    claude("c-sdk", app, "sdk-cli");
+    claude("c-plain", app);
+    codex("x-agent-child", app, { originator: "codex_cli_rs", ...spawnedBy("x-agent") });
+    codex("x-cli", app, { originator: "codex_cli_rs", source: "cli" }, true);
+    codex("x-cli-child", nested, { originator: "codex_cli_rs", ...spawnedBy("x-cli") });
+    codex("x-desktop", app, { originator: "Codex Desktop", source: "vscode" });
+    codex("x-server", app, { originator: "codex_cli_rs", source: "vscode" });
+
+    const agent = (id: string) => ({ id, title: id, provider: "claude", cwd: app, projectRoot: app, parentId: null, archived: false, workspace: null });
+    write(
+      ".paseo/plugin-data/token-tally/agent-directory.json",
+      JSON.stringify({ version: 1, entries: [["c-agent", agent("ag-1")], ["x-agent", agent("ag-2")]] }),
+    );
+    const db = new DatabaseSync(NodePath.join(home, ".paseo", "paseo.db"));
+    db.exec(`
+      CREATE TABLE agents (id TEXT PRIMARY KEY, cwd TEXT NOT NULL);
+      CREATE TABLE agent_provider_sessions (agent_id TEXT, provider TEXT, session_id TEXT, is_current INTEGER, is_session_id INTEGER);
+    `);
+    db.prepare(`INSERT INTO agents VALUES ('ag-1', ?)`).run(app);
+    db.prepare(`INSERT INTO agent_provider_sessions VALUES ('ag-1', 'claude', 'c-old', 0, 1)`).run();
+    db.close();
+
+    const sent: IngestPayload[] = [];
+    const hub = {
+      ingest: async (payload: IngestPayload) => {
+        sent.push(payload);
+        return {
+          accepted: true, stale: false, machineId: payload.machineId, seq: payload.seq,
+          usageBucketsReplaced: 0, activityBucketsReplaced: 0, quotaSnapshotsRecorded: 0, resetsDetected: 0,
+          serverTime: "2026-12-19T18:00:00.000Z",
+        };
+      },
+    } as unknown as HubClient;
+    const dataDir = makeTmpDir();
+    const collector = new AgentCollector({
+      hubClient: hub, stateStore: new AgentStateStore(dataDir, "test-pc"), dataDir, home, environment,
+      readUsageReports: async () => null,
+      now: () => Date.parse("2026-12-19T18:15:30.000Z"),
+    });
+    await collector.collectOnce();
+    await collector.flush();
+
+    const payload = sent[0]!;
+    const seen = Object.fromEntries(
+      (payload.sessionHours ?? []).map((s) => [s.session, [s.attribution?.agent, s.attribution?.project, s.attribution?.inherited]]),
+    );
+    const of = (provider: string, id: string) =>
+      seen[createHash("sha256").update(`${provider}\0${id}`).digest("hex").slice(0, 32)];
+    expect({
+      agent: of("claude", "c-agent"),
+      old: of("claude", "c-old"),
+      cli: of("claude", "c-cli"),
+      t3: of("claude", "c-t3"),
+      desktop: of("claude", "c-desktop"),
+      worktree: of("claude", "c-worktree"),
+      sdk: of("claude", "c-sdk"),
+      plain: of("claude", "c-plain"),
+      codexAgentChild: of("codex", "x-agent-child"),
+      codexCli: of("codex", "x-cli"),
+      codexCliChild: of("codex", "x-cli-child"),
+      codexDesktop: of("codex", "x-desktop"),
+      codexServer: of("codex", "x-server"),
+    }).toEqual({
+      agent: ["ag-1", "dir:app", false],
+      old: ["source:paseo", "dir:app", false],
+      cli: ["source:cli", "dir:app", false],
+      t3: ["source:t3-code", "dir:app", false],
+      desktop: ["source:desktop", "dir:app", false],
+      worktree: ["source:paseo", "dir:fix", false],
+      sdk: [null, "dir:app", false],
+      plain: [null, "dir:app", false],
+      codexAgentChild: ["ag-2", "dir:app", true],
+      codexCli: ["source:cli", "dir:app", false],
+      codexCliChild: ["source:cli", "dir:app", false],
+      codexDesktop: ["source:desktop", "dir:app", false],
+      codexServer: [null, "dir:app", false],
+    });
+    expect(Object.keys(payload.agents ?? {}).sort()).toEqual(["ag-1", "ag-2"]);
   });
 });

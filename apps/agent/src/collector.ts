@@ -3,14 +3,12 @@ import { createHash } from "node:crypto";
 import * as NodeFS from "node:fs/promises";
 import * as NodeOS from "node:os";
 import {
-  agentDirectoryFile,
   claudeHomes,
   claudeLogins,
   claudeUsageReader,
   codexDirectories,
   connectCodexRpc,
   createUsageService,
-  pluginDataDir,
   readClaudeLimits,
   readCodexQuotaSnapshot,
   scanCodexRolloutRateLimits,
@@ -24,6 +22,7 @@ import {
   HUB_SCHEMA_VERSION,
   ceilToUtcHourMs,
   hasIncompleteSource,
+  isSourceAgent,
   sanitizeProjectKey,
   sanitizeRemoteUrl,
   type CreditRedemptionInput,
@@ -55,6 +54,7 @@ import {
   readPaseoQuotaHistory,
   type QuotaHistoryCursor,
 } from "./paseoQuotaHistory.js";
+import { SessionSources } from "./sessionSources.js";
 import type { AgentStateStore } from "./state.js";
 import packageJson from "../package.json" with { type: "json" };
 
@@ -247,6 +247,7 @@ export class AgentCollector {
   private readonly hubClient: HubClient;
   private readonly stateStore: AgentStateStore;
   private readonly usageService: UsageService;
+  private readonly sessionSources: SessionSources;
   private readonly machineName: string;
   private readonly home: string;
   private readonly environment: NodeJS.ProcessEnv;
@@ -287,6 +288,11 @@ export class AgentCollector {
       defaultPaseoQuotaHistoryDbPath(this.environment, this.home);
     this.quotaHistoryBatchLimit = config.quotaHistoryBatchLimit;
 
+    this.sessionSources = new SessionSources({
+      home: this.home,
+      environment: this.environment,
+      dataDir: config.dataDir,
+    });
     this.usageService =
       config.usageService ??
       createUsageService({
@@ -297,7 +303,7 @@ export class AgentCollector {
         // P1-5: Block Cursor remote calls unless explicitly enabled.
         fetchApi: this.enableCursorRemote ? undefined : createDisabledFetchApi(),
         now: this.now,
-        agentDirectoryFile: agentDirectoryFile(pluginDataDir(this.environment, this.home)),
+        agentDirectoryFile: this.sessionSources.file,
       });
   }
 
@@ -470,6 +476,11 @@ export class AgentCollector {
     const sinceUtc = new Date(sinceMs).toISOString();
     const untilUtc = new Date(untilMs).toISOString();
 
+    try {
+      await this.sessionSources.refresh();
+    } catch (error) {
+      this.logger.warn("[agent] Usage sources could not be saved; new sessions stay unidentified:", error);
+    }
     const summary = await this.usageService.readSummary({
       since: sinceUtc,
       until: untilUtc,
@@ -513,6 +524,7 @@ export class AgentCollector {
     for (const [id, { sessions: _sessions, childSessions: _children, ...agent }] of Object.entries(
       summary.agents ?? {},
     )) {
+      if (isSourceAgent(id)) continue;
       agents[id] = {
         ...agent,
         project: agent.project ? sanitizeProjectKey(agent.project) : null,
