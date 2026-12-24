@@ -538,6 +538,7 @@ export class HubStore {
     const untilMs = Date.parse(payload.coverage.untilUtc);
 
     let stale = false;
+    let lastSeq = payload.seq;
     let usageBucketsReplaced = 0;
     let activityBucketsReplaced = 0;
 
@@ -549,6 +550,7 @@ export class HubStore {
 
       if (existing && payload.seq <= Number(existing.last_seq)) {
         stale = true;
+        lastSeq = Number(existing.last_seq);
         this.db.exec("COMMIT");
       } else {
         this.db
@@ -650,6 +652,7 @@ export class HubStore {
       stale,
       machineId: payload.machineId,
       seq: payload.seq,
+      lastSeq,
       usageBucketsReplaced,
       activityBucketsReplaced,
       quotaSnapshotsRecorded,

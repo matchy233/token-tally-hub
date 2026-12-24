@@ -227,10 +227,20 @@ function buildHourChunks(
 
 export interface CollectTickResult {
   readonly skippedBackoff?: boolean;
+  /** Uploads of this tick the Hub did not store. */
+  readonly rejectedUploads: number;
   readonly ingestResponse?: IngestResponse;
   readonly usageBucketCount: number;
   readonly activityBucketCount: number;
   readonly quotaSnapshotCount: number;
+}
+
+function isStored(response: IngestResponse): boolean {
+  return response.accepted && !response.stale;
+}
+
+export function rejectedUploadsMessage(count: number): string {
+  return `Sync failed: the Hub ignored ${count} upload(s) because it already holds a newer sequence number for this machine ID. Check that no other agent uses the same machine ID; an older Hub accepts uploads again once this agent's sequence number catches up.`;
 }
 
 export class AgentCollector {
@@ -305,6 +315,7 @@ export class AgentCollector {
     if (!this.backoff.canRun("hub:ingest", nowMs)) {
       return {
         skippedBackoff: true,
+        rejectedUploads: 0,
         usageBucketCount: 0,
         activityBucketCount: 0,
         quotaSnapshotCount: 0,
@@ -338,15 +349,16 @@ export class AgentCollector {
 
     const needsUpgrade = (state.backfillVersion ?? 1) < BACKFILL_SCHEMA_VERSION;
     const hubSupportsUpgrade =
-      normal.response.accepted &&
-      !normal.response.stale &&
+      isStored(normal.response) &&
       (normal.response.hubSchemaVersion ?? 1) >= BACKFILL_SCHEMA_VERSION;
 
+    let rejectedUploads = isStored(normal.response) ? 0 : 1;
     if (needsUpgrade && hubSupportsUpgrade && !normal.hasIncomplete) {
-      await this.runUpgradeBackfill(state.machineId, untilMs, lookbackSinceMs, nowMs);
+      rejectedUploads += await this.runUpgradeBackfill(state.machineId, untilMs, lookbackSinceMs, nowMs);
     }
 
     return {
+      rejectedUploads,
       ingestResponse: normal.response,
       usageBucketCount: normal.usageBucketCount,
       activityBucketCount: normal.activityBucketCount,
@@ -367,6 +379,7 @@ export class AgentCollector {
       MAX_BACKFILL_CHUNK_DAYS * DAY_MS,
     );
     let allClean = true;
+    let rejectedUploads = 0;
     let lastResponse: IngestResponse | undefined;
     let usageBucketCount = 0;
     let activityBucketCount = 0;
@@ -387,9 +400,8 @@ export class AgentCollector {
       usageBucketCount += result.usageBucketCount;
       activityBucketCount += result.activityBucketCount;
       quotaSnapshotCount += result.quotaSnapshotCount;
-      if (!result.response.accepted || result.response.stale || result.hasIncomplete) {
-        allClean = false;
-      }
+      if (!isStored(result.response)) rejectedUploads += 1;
+      if (!isStored(result.response) || result.hasIncomplete) allClean = false;
     }
 
     if (allClean && lastResponse) {
@@ -401,6 +413,7 @@ export class AgentCollector {
     }
 
     return {
+      rejectedUploads,
       ingestResponse: lastResponse,
       usageBucketCount,
       activityBucketCount,
@@ -413,7 +426,7 @@ export class AgentCollector {
     untilMs: number,
     lookbackSinceMs: number,
     nowMs: number,
-  ): Promise<void> {
+  ): Promise<number> {
     const targetDays = Math.max(this.backfillDays, this.upgradeBackfillDays);
     const histSinceMs = untilMs - targetDays * DAY_MS;
     const chunks = buildHourChunks(histSinceMs, lookbackSinceMs, MAX_BACKFILL_CHUNK_DAYS * DAY_MS);
@@ -428,14 +441,13 @@ export class AgentCollector {
         includeRealtimeExtras: false,
         passiveCodexDays: 0,
       });
-      const acceptedV2 =
-        res.response.accepted &&
-        !res.response.stale &&
-        (res.response.hubSchemaVersion ?? 1) >= BACKFILL_SCHEMA_VERSION;
-      if (!acceptedV2 || res.hasIncomplete) return;
+      if (!isStored(res.response)) return 1;
+      const isV2 = (res.response.hubSchemaVersion ?? 1) >= BACKFILL_SCHEMA_VERSION;
+      if (!isV2 || res.hasIncomplete) return 0;
     }
 
     this.stateStore.markBackfilled(new Date(nowMs).toISOString(), BACKFILL_SCHEMA_VERSION);
+    return 0;
   }
 
   private async collectAndSendSlice(params: {
@@ -582,9 +594,15 @@ export class AgentCollector {
     };
 
     try {
-      const response = await this.hubClient.ingest(payload);
+      let response = await this.hubClient.ingest(payload);
+      if (response.stale && response.lastSeq !== undefined) {
+        response = await this.hubClient.ingest({
+          ...payload,
+          seq: this.stateStore.nextSeq(response.lastSeq),
+        });
+      }
       this.backoff.recordSuccess("hub:ingest");
-      if (response.accepted && !response.stale && quotaHistoryCursor !== null) {
+      if (isStored(response) && quotaHistoryCursor !== null) {
         this.stateStore.markQuotaHistorySynced(quotaHistoryCursor);
       }
       return {
@@ -814,6 +832,8 @@ export function startAgentLoop(
         const res = await collector.collectOnce();
         if (res.skippedBackoff) {
           logger.log("[agent] Tick skipped due to active backoff.");
+        } else if (res.rejectedUploads > 0) {
+          logger.error(`[agent] ${rejectedUploadsMessage(res.rejectedUploads)}`);
         } else {
           logger.log(
             `[agent] Synced seq=${res.ingestResponse?.seq ?? "?"} usageBuckets=${res.usageBucketCount} activityBuckets=${res.activityBucketCount} quotaSnapshots=${res.quotaSnapshotCount}`,

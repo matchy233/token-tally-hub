@@ -101,10 +101,11 @@ export class AgentStateStore {
     return this.state;
   }
 
-  nextSeq(): number {
+  /** The next seq is above both this agent's last one and `floor`, the Hub's last one when known. */
+  nextSeq(floor = 0): number {
     const next: AgentState = {
       ...this.state,
-      lastSeq: this.state.lastSeq + 1,
+      lastSeq: Math.max(this.state.lastSeq, floor) + 1,
     };
     this.state = next;
     this.persist(next);

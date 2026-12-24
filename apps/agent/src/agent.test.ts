@@ -469,6 +469,84 @@ describe("Agent uploads for the Hub's Usage screen", () => {
     expect(sent[0]?.coverage.complete).toBe(true);
   });
 
+  it("moves past the Hub's seq after losing its own state, and reports uploads the Hub still ignores", async () => {
+    let hubSeq = 40;
+    let reportsLastSeq = true;
+    const stored: IngestPayload[] = [];
+    const hub = {
+      ingest: async (payload: IngestPayload) => {
+        const stale = payload.seq <= hubSeq;
+        if (!stale) {
+          hubSeq = payload.seq;
+          stored.push(payload);
+        }
+        return {
+          accepted: true,
+          stale,
+          machineId: payload.machineId,
+          seq: payload.seq,
+          ...(reportsLastSeq ? { lastSeq: hubSeq } : {}),
+          usageBucketsReplaced: 0,
+          activityBucketsReplaced: 0,
+          quotaSnapshotsRecorded: 0,
+          resetsDetected: 0,
+          hubSchemaVersion: 2,
+          serverTime: "2026-12-19T18:00:00.000Z",
+        };
+      },
+    } as unknown as HubClient;
+    const usageService: UsageService = {
+      readSummary: async () => ({
+        readAt: "2026-12-19T18:15:00.000Z",
+        resolution: "hour",
+        timeZone: "UTC",
+        buckets: [],
+        activityBuckets: [],
+        sessionPresence: [],
+        sources: [],
+        pricing: { status: "cached", fetchedAt: null, knownModels: 0 },
+        scanDurationMs: 1,
+      }),
+      flush: async () => {},
+    };
+    const freshCollector = () => {
+      const dataDir = makeTmpDir();
+      const stateStore = new AgentStateStore(dataDir, "same-pc");
+      const collector = new AgentCollector({
+        hubClient: hub,
+        stateStore,
+        dataDir,
+        home: dataDir,
+        environment: {},
+        backfillDays: 60,
+        usageService,
+        readUsageReports: async () => null,
+        now: () => Date.parse("2026-12-19T18:15:30.000Z"),
+      });
+      return { collector, stateStore };
+    };
+
+    const recovered = freshCollector();
+    expect((await recovered.collector.collectOnce()).rejectedUploads).toBe(0);
+    expect(stored.map((p) => p.seq)).toEqual([41, 42]);
+    expect(recovered.stateStore.get().backfilledAt).toBeDefined();
+
+    // A Hub that predates lastSeq: nothing is stored, and the tick says so.
+    reportsLastSeq = false;
+    stored.length = 0;
+    const ignored = freshCollector();
+    expect((await ignored.collector.collectOnce()).rejectedUploads).toBe(2);
+    expect(stored).toHaveLength(0);
+    expect(ignored.stateStore.get().backfilledAt).toBeUndefined();
+
+    // The seq passes the Hub's between the two chunks: the tick still reports the lost one.
+    hubSeq = 1;
+    const partly = freshCollector();
+    const result = await partly.collector.collectOnce();
+    expect(result.ingestResponse?.stale).toBe(false);
+    expect(result.rejectedUploads).toBe(1);
+  });
+
   it("merges colliding dirty and clean project keys before uploading payload.projects", async () => {
     const dataDir = makeTmpDir();
     const sent: IngestPayload[] = [];

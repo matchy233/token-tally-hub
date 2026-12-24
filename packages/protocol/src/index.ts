@@ -203,6 +203,8 @@ export const IngestResponseSchema = z.object({
   stale: z.boolean().default(false),
   machineId: z.string(),
   seq: z.number().int().nonnegative(),
+  /** Highest seq the Hub holds for this machine; absent from older Hubs. */
+  lastSeq: z.number().int().nonnegative().optional(),
   usageBucketsReplaced: z.number().int().nonnegative(),
   activityBucketsReplaced: z.number().int().nonnegative(),
   quotaSnapshotsRecorded: z.number().int().nonnegative(),

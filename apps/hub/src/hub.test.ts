@@ -359,6 +359,7 @@ describe("HubStore correctness (P1-1..P1-4, P2-1)", () => {
       nowMs,
     );
     expect(staleRes.stale).toBe(true);
+    expect(staleRes.lastSeq).toBe(2);
 
     const dash = store.queryDashboard(
       { range: "7d", tz: "UTC", quotaDays: 30 },

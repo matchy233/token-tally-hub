@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import * as NodeOS from "node:os";
 import { createHubClient } from "@token-tally/hub-client";
-import { AgentCollector, startAgentLoop } from "./collector.js";
+import { AgentCollector, rejectedUploadsMessage, startAgentLoop } from "./collector.js";
 import { AgentStateStore, defaultAgentDataDir } from "./state.js";
 
 function parseArgs(argv: readonly string[]) {
@@ -115,6 +115,7 @@ Options:
       forceBackfillDays: flags.has("backfill-days") ? backfillDays : undefined,
     });
     await collector.flush();
+    if (res.rejectedUploads > 0) throw new Error(rejectedUploadsMessage(res.rejectedUploads));
     console.log(
       `[agent] One-shot sync complete: seq=${res.ingestResponse?.seq ?? "?"}, usageBuckets=${res.usageBucketCount}, activityBuckets=${res.activityBucketCount}, quotaSnapshots=${res.quotaSnapshotCount}`,
     );
