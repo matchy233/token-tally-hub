@@ -298,6 +298,28 @@ export const MachineUsageQuerySchema = UsageSummaryInput.omit({ refresh: true, s
 });
 export type MachineUsageQuery = z.infer<typeof MachineUsageQuerySchema>;
 
+/** The Overview page's request; without a machine it covers all of them, copies counted once. */
+export const UsageOverviewQuerySchema = MachineUsageQuerySchema.partial({ machineId: true });
+export type UsageOverviewQuery = z.infer<typeof UsageOverviewQuerySchema>;
+
+export const UsageOverviewBucketSchema = z.object({
+  bucket: z.string(),
+  provider: UsageProvider,
+  source: UsageSource,
+  costUsd: z.number().nonnegative(),
+  tokens: z.number().int().nonnegative(),
+});
+export type UsageOverviewBucket = z.infer<typeof UsageOverviewBucketSchema>;
+
+export const UsageOverviewSchema = z.object({
+  readAt: z.string(),
+  resolution: UsageResolution,
+  timeZone: z.string(),
+  buckets: z.array(UsageOverviewBucketSchema),
+  dedupeNotes: z.array(z.string()),
+});
+export type UsageOverview = z.infer<typeof UsageOverviewSchema>;
+
 export const DashboardPayloadSchema = z.object({
   generatedAt: z.string(),
   timeZone: z.string(),

@@ -1271,6 +1271,93 @@ describe("Usage reported by several machines", () => {
   });
 });
 
+describe("Usage sources", () => {
+  const nowMs = Date.parse("2026-12-19T20:00:00.000Z");
+  const hour = "2026-12-19T17";
+  const window = {
+    since: "2026-12-19T00:00:00.000Z",
+    until: "2026-12-20T00:00:00.000Z",
+    resolution: "day" as const,
+    timeZone: "UTC",
+  };
+
+  /** One session per agent field, each with its own cost. */
+  function labelled(machineId: string, sessions: ReadonlyArray<{ id: string; agent?: string; cost: number }>): IngestPayload {
+    const template = makeIngest();
+    const byAgent = Map.groupBy(sessions, (s) => s.agent);
+    return makeIngest({
+      machineId,
+      usageBuckets: [...byAgent].map(([agent, held]) => ({
+        ...template.usageBuckets[0]!,
+        ...(agent ? { agent } : {}),
+        project: "dir:demo",
+        costUsd: held.reduce((sum, s) => sum + s.cost, 0),
+      })),
+      activityBuckets: [...byAgent.keys()].map((agent) => ({
+        ...template.activityBuckets[0]!,
+        ...(agent ? { agent } : {}),
+        project: "dir:demo",
+      })),
+      sessionHours: sessions.map((s) => ({
+        provider: "claude",
+        session: s.id.padEnd(32, "0"),
+        hours: [hour],
+        attribution: { project: "dir:demo", agent: s.agent ?? null, inherited: false },
+      })),
+      agents: { "ag-1": { title: "Agent", provider: "claude", project: "dir:demo", workspace: null, parentId: null, archived: false } },
+    });
+  }
+
+  it("splits cost by harness and source, and keeps source entries out of the agent list", async () => {
+    const store = new HubStore({ dbPath: ":memory:" });
+    const config = { ...loadHubConfig({}, process.cwd()), port: 0 };
+    const server = createHubHttpServer({ store, config, now: () => nowMs });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("Expected TCP address");
+    try {
+      const client = createHubClient({ baseUrl: `http://127.0.0.1:${address.port}` });
+      const shared = { id: "both", agent: "source:t3-code", cost: 8 };
+      await client.ingest(labelled("pc-1", [
+        { id: "a", agent: "ag-1", cost: 1 },
+        { id: "b", agent: "source:paseo", cost: 2 },
+        { id: "c", agent: "source:cli", cost: 4 },
+        shared,
+        { id: "d", cost: 16 },
+      ]));
+      await client.ingest(labelled("pc-2", [shared, { id: "e", agent: "source:desktop", cost: 32 }]));
+
+      const bySource = (overview: Awaited<ReturnType<typeof client.getUsageOverview>>) =>
+        Object.fromEntries(overview.buckets.map((b) => [`${b.bucket} ${b.provider} ${b.source}`, b.costUsd]));
+      const all = await client.getUsageOverview(window);
+      expect(bySource(all)).toEqual({
+        "2026-12-19 claude paseo": 3,
+        "2026-12-19 claude cli": 4,
+        "2026-12-19 claude t3-code": 8,
+        "2026-12-19 claude unidentified": 16,
+        "2026-12-19 claude desktop": 32,
+      });
+      expect(all.buckets.find((b) => b.source === "paseo")?.tokens).toBe(4000);
+      expect(bySource(await client.getUsageOverview({ ...window, machineId: "pc-2" }))).toEqual({
+        "2026-12-19 claude t3-code": 8,
+        "2026-12-19 claude desktop": 32,
+      });
+
+      const screen = await client.getUsageSummary({ ...window, machineId: "pc-1" });
+      expect(screen.buckets.map((b) => [b.agent, b.costUsd])).toEqual([["ag-1", 1], [undefined, 30]]);
+      expect((screen.activityBuckets ?? []).map((b) => [b.agent, b.calls])).toEqual([["ag-1", 5], [undefined, 20]]);
+      expect(Object.keys(screen.agents ?? {})).toEqual(["ag-1"]);
+      expect(screen.outsideSessions).toBe(4);
+      const dashboard = await client.getDashboard({ range: "7d", tz: "UTC" });
+      expect(dashboard.summary.buckets.map((b) => b.agent).sort()).toEqual(["ag-1", undefined]);
+      expect(dashboard.summary.buckets.reduce((sum, b) => sum + b.costUsd, 0)).toBe(63);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      store.close();
+    }
+  });
+});
+
 describe("Hub HTTP server split-token auth & end-to-end client", () => {
   it("enforces separate ingest and read tokens over HTTP", async () => {
     const store = new HubStore({ dbPath: ":memory:" });

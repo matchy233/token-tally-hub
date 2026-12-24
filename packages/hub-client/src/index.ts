@@ -7,6 +7,7 @@ import {
   type LimitsPayload,
   MachinesPayloadSchema,
   QuotaHistoryOutput,
+  UsageOverviewSchema,
   UsageSummary,
   WidgetPayloadSchema,
   type DashboardPayload,
@@ -19,6 +20,8 @@ import {
   type MachinesPayload,
   type MachineUsageQuery,
   type QuotaHistoryInput,
+  type UsageOverview,
+  type UsageOverviewQuery,
   type WidgetPayload,
   type WidgetQuery,
 } from "@token-tally/protocol";
@@ -69,6 +72,7 @@ export interface HubClient {
   getMachines(): Promise<MachinesPayload>;
   getLimits(): Promise<LimitsPayload>;
   getUsageSummary(query: MachineUsageQuery): Promise<UsageSummary>;
+  getUsageOverview(query: UsageOverviewQuery): Promise<UsageOverview>;
   getQuotaHistory(query?: Partial<QuotaHistoryInput>): Promise<QuotaHistoryOutput>;
   getWidget(query?: Partial<WidgetQuery>): Promise<WidgetPayload>;
 }
@@ -246,6 +250,16 @@ export function createHubClient(options: HubClientOptions): HubClient {
         timeZone: query.timeZone,
       });
       return request("GET", `/api/v1/usage-summary${qs}`, UsageSummary);
+    },
+    getUsageOverview(query) {
+      const qs = buildSearchParams({
+        machineId: query.machineId,
+        since: query.since,
+        until: query.until,
+        resolution: query.resolution,
+        timeZone: query.timeZone,
+      });
+      return request("GET", `/api/v1/usage-overview${qs}`, UsageOverviewSchema);
     },
     getQuotaHistory(query = {}) {
       const qs = buildSearchParams({

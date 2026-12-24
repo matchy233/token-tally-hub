@@ -8,6 +8,7 @@ import {
   isValidTimeZone,
   LeaseRequestSchema,
   MachineUsageQuerySchema,
+  UsageOverviewQuerySchema,
   QuotaHistoryInput,
   WidgetQuerySchema,
 } from "@token-tally/protocol";
@@ -234,6 +235,7 @@ export function createHubHttpServer(options: CreateHubServerOptions): NodeHttp.S
           pathname === "/api/v1/machines" ||
           pathname === "/api/v1/limits" ||
           pathname === "/api/v1/usage-summary" ||
+          pathname === "/api/v1/usage-overview" ||
           pathname === "/api/v1/quota" ||
           pathname === "/api/v1/widget");
 
@@ -289,6 +291,20 @@ export function createHubHttpServer(options: CreateHubServerOptions): NodeHttp.S
             return;
           }
           sendJson(res, 200, summary);
+          return;
+        }
+
+        if (pathname === "/api/v1/usage-overview") {
+          const parsed = UsageOverviewQuerySchema.safeParse(params);
+          if (!parsed.success) {
+            sendJson(res, 400, { error: "Invalid usage overview query", issues: parsed.error.issues });
+            return;
+          }
+          if (!isValidTimeZone(parsed.data.timeZone)) {
+            sendJson(res, 400, { error: `Invalid IANA time zone: ${parsed.data.timeZone}` });
+            return;
+          }
+          sendJson(res, 200, store.queryUsageOverview(parsed.data, now()));
           return;
         }
 

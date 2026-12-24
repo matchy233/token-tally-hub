@@ -18,7 +18,12 @@ import {
   type LimitsReading,
   type LeaseResponse,
   type MachineSummary,
+  isSourceAgent,
+  sourceOfAgent,
   type MachineUsageQuery,
+  type UsageOverview,
+  type UsageOverviewBucket,
+  type UsageOverviewQuery,
   type ParsedDashboardQuery,
   type ParsedLeaseRequest,
   type ParsedWidgetQuery,
@@ -1126,7 +1131,7 @@ export class HubStore {
     const outside = this.db
       .prepare(
         `SELECT COUNT(DISTINCT session) AS n FROM session_hours
-         WHERE ${range} AND attributed = 1 AND agent IS NULL`,
+         WHERE ${range} AND attributed = 1 AND (agent IS NULL OR agent LIKE 'source:%')`,
       )
       .get(...args) as { n: number };
     const projectSessionRows = this.db
@@ -1379,7 +1384,8 @@ export class HubStore {
     for (const r of usageRows) {
       const localBucket = formatBucketInTimeZone(Number(r.bucket_ms), timeZone, resolution);
       const project = r.project ? sanitizeProjectKey(r.project) : "";
-      const key = `${localBucket}\0${r.provider}\0${r.model}\0${project}\0${r.agent}`;
+      const agent = isSourceAgent(r.agent) ? "" : r.agent;
+      const key = `${localBucket}\0${r.provider}\0${r.model}\0${project}\0${agent}`;
       const existing = usageMap.get(key);
       const rowPriced =
         r.priced_cached_input_tokens === null || r.priced_cached_input_tokens === undefined
@@ -1394,7 +1400,7 @@ export class HubStore {
           provider: r.provider,
           model: r.model,
           ...(project ? { project } : {}),
-          ...(r.agent ? { agent: r.agent } : {}),
+          ...(agent ? { agent } : {}),
           totals: {
             uncachedInputTokens: Number(r.uncached_input_tokens),
             cachedInputTokens: Number(r.cached_input_tokens),
@@ -1467,7 +1473,8 @@ export class HubStore {
     for (const a of activityRows) {
       const localBucket = formatBucketInTimeZone(Number(a.bucket_ms), timeZone, resolution);
       const project = a.project ? sanitizeProjectKey(a.project) : "";
-      const key = `${localBucket}\0${a.provider}\0${project}\0${a.agent}\0${a.kind}\0${a.namespace}\0${a.name}`;
+      const agent = isSourceAgent(a.agent) ? "" : a.agent;
+      const key = `${localBucket}\0${a.provider}\0${project}\0${agent}\0${a.kind}\0${a.namespace}\0${a.name}`;
       const rowCalls = Number(a.calls);
       const rowErrors = Number(a.errors);
       const rowDurationMs = Number(a.duration_ms);
@@ -1484,7 +1491,7 @@ export class HubStore {
             bucket: localBucket,
             provider: a.provider,
             ...(project ? { project } : {}),
-            ...(a.agent ? { agent: a.agent } : {}),
+            ...(agent ? { agent } : {}),
             kind: a.kind,
             ...(a.namespace ? { namespace: a.namespace } : {}),
             name: a.name,
@@ -1640,6 +1647,35 @@ export class HubStore {
       ),
       agents,
       outsideSessions: sessions.outside,
+    };
+  }
+
+  queryUsageOverview(query: UsageOverviewQuery, nowMs: number = Date.now()): UsageOverview {
+    const sinceMs = Date.parse(query.since);
+    const untilMs = Date.parse(query.until);
+    const usage = this.loadUsageRows(sinceMs, untilMs, query.machineId);
+    const duplicates = query.machineId ? null : this.findDuplicateRows(usage, [], sinceMs, untilMs);
+    const buckets = new Map<string, UsageOverviewBucket>();
+    for (const row of usage) {
+      if (duplicates?.isDuplicate(row)) continue;
+      const bucket = formatBucketInTimeZone(Number(row.bucket_ms), query.timeZone, query.resolution);
+      const source = sourceOfAgent(row.agent);
+      const key = `${bucket}\0${row.provider}\0${source}`;
+      const held = buckets.get(key) ?? { bucket, provider: row.provider, source, costUsd: 0, tokens: 0 };
+      held.costUsd += Number(row.cost_usd);
+      held.tokens +=
+        Number(row.uncached_input_tokens) +
+        Number(row.cached_input_tokens) +
+        Number(row.cache_creation_tokens) +
+        Number(row.output_tokens);
+      buckets.set(key, held);
+    }
+    return {
+      readAt: new Date(nowMs).toISOString(),
+      resolution: query.resolution,
+      timeZone: query.timeZone,
+      buckets: [...buckets.values()].sort((a, b) => a.bucket.localeCompare(b.bucket)),
+      dedupeNotes: duplicates?.notes ?? [],
     };
   }
 
