@@ -13,7 +13,7 @@ public sealed class CustomSettings : WidgetCustomSettings
     private string _themeMode = "auto";
     private bool _transparentBackground = true;
     private WidgetBackground _background = new();
-    private WidgetCornerRadius _cornerRadius = new();
+    private WidgetCornerRadius _cornerRadius = new(14);
     private WidgetBorder _border = new();
 
     /// <summary>Base URL of the self-hosted Token Tally Hub.</summary>

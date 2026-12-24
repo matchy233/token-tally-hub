@@ -17,6 +17,6 @@ public sealed partial class AppearancePage : Page, IBreadcrumbNavigable
         InitializeComponent();
     }
 
-    public List<Crumb> GetCrumbNavigationHeiarchy() =>
-        new() { new Crumb("Appearance", typeof(AppearancePage)) };
+    public Crumb[] GetCrumbNavigationHeiarchy() =>
+        [new Crumb("Appearance", typeof(AppearancePage))];
 }

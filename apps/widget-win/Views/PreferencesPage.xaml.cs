@@ -24,8 +24,8 @@ public sealed partial class PreferencesPage : Page, IBreadcrumbNavigable
     private static CustomSettings Settings =>
         WidgetApplication.CustomSettings as CustomSettings ?? new CustomSettings();
 
-    public List<Crumb> GetCrumbNavigationHeiarchy() =>
-        new() { new Crumb("Preferences", typeof(PreferencesPage)) };
+    public Crumb[] GetCrumbNavigationHeiarchy() =>
+        [new Crumb("Preferences", typeof(PreferencesPage))];
 
     private void LoadFromSettings()
     {
