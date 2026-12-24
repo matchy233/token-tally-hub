@@ -20,6 +20,8 @@ import {
   type MachineSummary,
   isSourceAgent,
   type SessionPresence,
+  type SessionSummary,
+  type ToolPresence,
   sourceOfAgent,
   type MachineUsageQuery,
   type UsageOverview,
@@ -452,6 +454,7 @@ export class HubStore {
         duration_count INTEGER,
         est_input_tokens INTEGER NOT NULL DEFAULT 0,
         est_output_tokens INTEGER NOT NULL DEFAULT 0,
+        has_sessions INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (machine_id, provider, bucket_utc, project, agent, kind, namespace, name)
       );
       CREATE INDEX IF NOT EXISTS idx_activity_buckets_range
@@ -474,6 +477,23 @@ export class HubStore {
       );
       CREATE INDEX IF NOT EXISTS idx_session_hours_range
         ON session_hours (machine_id, bucket_ms);
+
+      CREATE TABLE IF NOT EXISTS tool_hours (
+        machine_id TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        bucket_ms INTEGER NOT NULL,
+        session TEXT NOT NULL,
+        attributed INTEGER NOT NULL,
+        project TEXT,
+        agent TEXT,
+        inherited INTEGER NOT NULL,
+        calls INTEGER NOT NULL,
+        results INTEGER NOT NULL,
+        first_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (machine_id, provider, bucket_ms, session)
+      );
+      CREATE INDEX IF NOT EXISTS idx_tool_hours_range
+        ON tool_hours (machine_id, bucket_ms);
 
       CREATE TABLE IF NOT EXISTS machine_agents (
         machine_id TEXT NOT NULL,
@@ -527,6 +547,7 @@ export class HubStore {
     this.ensureColumn("activity_buckets", "duration_count", "INTEGER");
     this.ensureColumn("activity_buckets", "est_input_tokens", "INTEGER NOT NULL DEFAULT 0");
     this.ensureColumn("activity_buckets", "est_output_tokens", "INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("activity_buckets", "has_sessions", "INTEGER NOT NULL DEFAULT 0");
     this.ensureColumn("session_hours", "tokens", "INTEGER");
     this.ensureColumn("session_hours", "first_at_ms", "INTEGER");
   }
@@ -598,6 +619,10 @@ export class HubStore {
           `DELETE FROM activity_buckets
            WHERE machine_id = ? AND provider = ? AND bucket_ms >= ? AND bucket_ms < ?`,
         );
+        const deleteToolHours = this.db.prepare(
+          `DELETE FROM tool_hours
+           WHERE machine_id = ? AND provider = ? AND bucket_ms >= ? AND bucket_ms < ?`,
+        );
         const deleteSources = this.db.prepare(
           `DELETE FROM machine_sources WHERE machine_id = ? AND provider = ?`,
         );
@@ -616,6 +641,7 @@ export class HubStore {
             if (writableProviders.has(provider)) {
               deleteUsage.run(payload.machineId, provider, sinceMs, untilMs);
               deleteActivity.run(payload.machineId, provider, sinceMs, untilMs);
+              deleteToolHours.run(payload.machineId, provider, sinceMs, untilMs);
             }
             // Replace active store/source metadata for reported providers so unmounted stores are cleaned (P1-3).
             deleteSources.run(payload.machineId, provider);
@@ -627,7 +653,8 @@ export class HubStore {
         }
         const usage = this.writeUsageBuckets(payload, writableProviders, sinceMs, untilMs);
         usageBucketsReplaced = usage.written;
-        activityBucketsReplaced = this.writeActivityBuckets(payload, writableProviders, sinceMs, untilMs);
+        const activity = this.writeActivityBuckets(payload, writableProviders, sinceMs, untilMs);
+        activityBucketsReplaced = activity.written;
 
         if (payload.coverage.complete) {
           this.upsertSources(payload.machineId, payload.sources, nowMs);
@@ -638,6 +665,7 @@ export class HubStore {
         if (payload.sessionHours) {
           this.writeSessionHours(payload, writableProviders, sinceMs, untilMs, usage.filledHours);
         }
+        this.writeToolHours(payload, activity.filledHours);
         if (payload.agents) this.upsertAgents(payload.machineId, payload.agents, nowMs);
         if (payload.coverage.complete && payload.limits) {
           this.replaceLimits(payload.machineId, payload.limits, nowMs);
@@ -736,6 +764,11 @@ export class HubStore {
     ] as const) {
       const clear = this.db.prepare(`DELETE FROM ${table} WHERE machine_id = ? AND provider = ? AND bucket_utc = ?`);
       for (const hour of hours) clear.run(payload.machineId, ...(hour.split("\0") as [string, string]));
+    }
+    const clearTools = this.db.prepare(`DELETE FROM tool_hours WHERE machine_id = ? AND provider = ? AND bucket_ms = ?`);
+    for (const hour of activity.replaceable) {
+      const [provider, bucket] = hour.split("\0") as [string, string];
+      clearTools.run(payload.machineId, provider, parseUtcHourBucketMs(bucket));
     }
     return new Set([...usage.kept, ...activity.kept]).size;
   }
@@ -859,13 +892,13 @@ export class HubStore {
     writableProviders: ReadonlySet<UsageProvider>,
     sinceMs: number,
     untilMs: number,
-  ): number {
+  ): { readonly written: number; readonly filledHours: ReadonlySet<string> } {
     const upsertActivity = this.db.prepare(`
       INSERT INTO activity_buckets (
         machine_id, provider, bucket_utc, bucket_ms, project, agent,
         kind, namespace, name, calls, errors, duration_ms,
-        duration_count, est_input_tokens, est_output_tokens
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        duration_count, est_input_tokens, est_output_tokens, has_sessions
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(machine_id, provider, bucket_utc, project, agent, kind, namespace, name) DO UPDATE SET
         bucket_ms = excluded.bucket_ms,
         calls = excluded.calls,
@@ -873,7 +906,8 @@ export class HubStore {
         duration_ms = excluded.duration_ms,
         duration_count = excluded.duration_count,
         est_input_tokens = excluded.est_input_tokens,
-        est_output_tokens = excluded.est_output_tokens
+        est_output_tokens = excluded.est_output_tokens,
+        has_sessions = excluded.has_sessions
     `);
     const hasActivityHour = this.db.prepare(
       `SELECT 1 FROM activity_buckets WHERE machine_id = ? AND provider = ? AND bucket_utc = ? LIMIT 1`,
@@ -888,11 +922,12 @@ export class HubStore {
         AND calls = ? AND errors = ?
     `);
     const existingHours = new Map<string, boolean>();
+    const filledHours = new Set<string>();
     let written = 0;
 
     for (const a of coalesceIngestActivityBuckets(payload.activityBuckets, writableProviders, sinceMs, untilMs)) {
+      const hourKey = `${a.provider}\0${a.bucket}`;
       if (!payload.coverage.complete) {
-        const hourKey = `${a.provider}\0${a.bucket}`;
         let hadRows = existingHours.get(hourKey);
         if (hadRows === undefined) {
           hadRows = Boolean(hasActivityHour.get(payload.machineId, a.provider, a.bucket));
@@ -935,10 +970,12 @@ export class HubStore {
         a.durationCount,
         a.estInputTokens,
         a.estOutputTokens,
+        payload.toolHours ? 1 : 0,
       );
+      filledHours.add(hourKey);
       written += 1;
     }
-    return written;
+    return { written, filledHours };
   }
 
   private upsertSources(
@@ -1133,6 +1170,33 @@ export class HubStore {
     }
   }
 
+  /** Names the sessions behind stored calls, so only an hour this upload filled takes any. */
+  private writeToolHours(payload: IngestPayload, filledHours: ReadonlySet<string>): void {
+    const insert = this.db.prepare(`
+      INSERT OR REPLACE INTO tool_hours (
+        machine_id, provider, bucket_ms, session, attributed, project, agent, inherited, calls, results, first_at_ms
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    for (const { provider, session, hours, calls, results, firstAtMs, attribution } of payload.toolHours ?? []) {
+      for (const [i, hour] of hours.entries()) {
+        if (!filledHours.has(`${provider}\0${hour}`)) continue;
+        insert.run(
+          payload.machineId,
+          provider,
+          parseUtcHourBucketMs(hour),
+          session,
+          attribution ? 1 : 0,
+          attribution?.project ? sanitizeProjectKey(attribution.project) : null,
+          attribution?.agent ?? null,
+          attribution?.inherited ? 1 : 0,
+          calls[i]!,
+          results[i]!,
+          firstAtMs[i]!,
+        );
+      }
+    }
+  }
+
   private upsertAgents(machineId: string, agents: NonNullable<IngestPayload["agents"]>, nowMs: number): void {
     const upsert = this.db.prepare(`
       INSERT INTO machine_agents (
@@ -1246,10 +1310,53 @@ export class HubStore {
 
   /** The window's sessions per bucket; amounts are left out of a session with an hour that has none stored. */
   private loadSessionPresence(query: MachineUsageQuery, sinceMs: number, untilMs: number): SessionPresence[] {
+    return this.loadSessionBuckets("session_hours", "tokens", "0", query, sinceMs, untilMs).map(
+      ({ session, buckets, isKnown }) => ({
+        ...session,
+        buckets: [...buckets.keys()],
+        ...(isKnown
+          ? {
+              tokens: [...buckets.values()].map((b) => b.amount),
+              firstAtMs: [...buckets.values()].map((b) => b.firstAtMs),
+            }
+          : {}),
+      }),
+    );
+  }
+
+  /** Null when the window has calls whose sessions were never sent: a partial list would pass for a full one. */
+  private loadToolPresence(query: MachineUsageQuery, sinceMs: number, untilMs: number): ToolPresence[] | null {
+    const unnamed = this.db
+      .prepare(
+        `SELECT 1 FROM activity_buckets
+         WHERE machine_id = ? AND bucket_ms >= ? AND bucket_ms < ? AND has_sessions = 0 LIMIT 1`,
+      )
+      .get(query.machineId, sinceMs, untilMs);
+    if (unnamed) return null;
+    return this.loadSessionBuckets("tool_hours", "calls", "results", query, sinceMs, untilMs).map(
+      ({ session, buckets }) => ({
+        ...session,
+        buckets: [...buckets.keys()],
+        calls: [...buckets.values()].map((b) => b.amount),
+        results: [...buckets.values()].map((b) => b.results),
+        firstAtMs: [...buckets.values()].map((b) => b.firstAtMs),
+      }),
+    );
+  }
+
+  private loadSessionBuckets(
+    table: "session_hours" | "tool_hours",
+    amount: "tokens" | "calls",
+    results: "results" | "0",
+    query: MachineUsageQuery,
+    sinceMs: number,
+    untilMs: number,
+  ) {
     const rows = this.db
       .prepare(
-        `SELECT provider, session, bucket_ms, attributed, project, agent, inherited, tokens, first_at_ms
-         FROM session_hours WHERE machine_id = ? AND bucket_ms >= ? AND bucket_ms < ? ORDER BY bucket_ms`,
+        `SELECT provider, session, bucket_ms, attributed, project, agent, inherited,
+                ${amount} AS amount, ${results} AS results, first_at_ms
+         FROM ${table} WHERE machine_id = ? AND bucket_ms >= ? AND bucket_ms < ? ORDER BY bucket_ms`,
       )
       .iterate(query.machineId, sinceMs, untilMs) as unknown as Iterable<{
       provider: UsageProvider;
@@ -1259,14 +1366,15 @@ export class HubStore {
       project: string | null;
       agent: string | null;
       inherited: number;
-      tokens: number | null;
+      amount: number | null;
+      results: number;
       first_at_ms: number | null;
     }>;
     const sessions = new Map<
       string,
       {
         readonly session: Pick<SessionPresence, "provider" | "sessionId" | "attribution">;
-        readonly buckets: Map<string, { tokens: number; firstAtMs: number }>;
+        readonly buckets: Map<string, { amount: number; results: number; firstAtMs: number }>;
         isKnown: boolean;
       }
     >();
@@ -1291,22 +1399,14 @@ export class HubStore {
         held = { session: { provider: row.provider, sessionId: row.session, attribution }, buckets: new Map(), isKnown: true };
         sessions.set(key, held);
       }
-      if (row.tokens === null || row.first_at_ms === null) held.isKnown = false;
-      const inBucket = held.buckets.get(bucket) ?? { tokens: 0, firstAtMs: Infinity };
-      inBucket.tokens += Number(row.tokens);
+      if (row.amount === null || row.first_at_ms === null) held.isKnown = false;
+      const inBucket = held.buckets.get(bucket) ?? { amount: 0, results: 0, firstAtMs: Infinity };
+      inBucket.amount += Number(row.amount);
+      inBucket.results += Number(row.results);
       inBucket.firstAtMs = Math.min(inBucket.firstAtMs, Number(row.first_at_ms));
       held.buckets.set(bucket, inBucket);
     }
-    return [...sessions.values()].map(({ session, buckets, isKnown }) => ({
-      ...session,
-      buckets: [...buckets.keys()],
-      ...(isKnown
-        ? {
-            tokens: [...buckets.values()].map((b) => b.tokens),
-            firstAtMs: [...buckets.values()].map((b) => b.firstAtMs),
-          }
-        : {}),
-    }));
+    return [...sessions.values()];
   }
 
   private loadAgents(machineId: string, ids: ReadonlySet<string>): Map<string, Omit<UsageAgent, "sessions" | "childSessions">> {
@@ -1344,6 +1444,7 @@ export class HubStore {
   prune(nowMs: number = Date.now()): { readonly usageDeleted: number; readonly activityDeleted: number } {
     const cutoffMs = nowMs - this.retentionDays * DAY_MS;
     this.db.prepare(`DELETE FROM session_hours WHERE bucket_ms < ?`).run(cutoffMs);
+    this.db.prepare(`DELETE FROM tool_hours WHERE bucket_ms < ?`).run(cutoffMs);
     const u = this.db.prepare(`DELETE FROM usage_buckets WHERE bucket_ms < ?`).run(cutoffMs);
     const a = this.db.prepare(`DELETE FROM activity_buckets WHERE bucket_ms < ?`).run(cutoffMs);
     this.db.prepare(`DELETE FROM poll_leases WHERE expires_at_ms < ?`).run(nowMs - HOUR_MS);
@@ -1760,7 +1861,7 @@ export class HubStore {
   }
 
   /** One machine's figures for the window the Usage screen asks for; null for an unknown machine. */
-  queryMachineUsage(query: MachineUsageQuery, nowMs: number = Date.now()): UsageSummary | null {
+  queryMachineUsage(query: MachineUsageQuery, nowMs: number = Date.now()): SessionSummary | null {
     const known = this.db.prepare(`SELECT 1 FROM machines WHERE machine_id = ?`).get(query.machineId);
     if (!known) return null;
     const sinceMs = Date.parse(query.since);
@@ -1786,6 +1887,7 @@ export class HubStore {
     for (const [id, agent] of this.loadAgents(query.machineId, agentIds)) {
       agents[id] = { ...agent, sessions: 0, childSessions: 0, ...sessions.byAgent.get(id) };
     }
+    const toolPresence = query.sessionPresence ? this.loadToolPresence(query, sinceMs, untilMs) : null;
     return {
       ...summary,
       sources: summary.sources.map((s) => ({ ...s, sessions: sessions.byProvider.get(s.provider) ?? 0 })),
@@ -1795,6 +1897,7 @@ export class HubStore {
       agents,
       outsideSessions: sessions.outside,
       ...(query.sessionPresence ? { sessionPresence: this.loadSessionPresence(query, sinceMs, untilMs) } : {}),
+      ...(toolPresence ? { toolPresence } : {}),
     };
   }
 

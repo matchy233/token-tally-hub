@@ -32,6 +32,8 @@ import {
   type MachineSourceMetadata,
   type SessionHours,
   type SessionPresence,
+  type SessionSummary,
+  type ToolHours,
   type UploadedAgent,
   type QuotaSnapshotInput,
   UsageProvider,
@@ -522,7 +524,7 @@ export class AgentCollector {
     } catch (error) {
       this.logger.warn("[agent] Usage sources could not be saved; new sessions stay unidentified:", error);
     }
-    const summary = await this.usageService.readSummary({
+    const summary: SessionSummary = await this.usageService.readSummary({
       since: sinceUtc,
       until: untilUtc,
       resolution: "hour",
@@ -543,28 +545,40 @@ export class AgentCollector {
         (a): a is UtcActivityBucket => allowedProviderSet.has(a.provider) && UTC_HOUR.test(a.bucket),
       )
       .map((a) => (a.project ? { ...a, project: sanitizeProjectKey(a.project) } : a));
+    const inHours = <S extends Pick<SessionPresence, "provider" | "sessionId" | "buckets" | "attribution">, T>(
+      sessions: readonly S[],
+      amountsOf: (session: S, inHour: (values: readonly number[]) => number[]) => T,
+    ) =>
+      sessions.flatMap((s) => {
+        const isHour = (_: unknown, i: number) => UTC_HOUR.test(s.buckets[i]!);
+        const hours = s.buckets.filter(isHour);
+        if (!allowedProviderSet.has(s.provider) || hours.length === 0) return [];
+        const attribution = s.attribution
+          ? {
+              ...s.attribution,
+              project: s.attribution.project ? sanitizeProjectKey(s.attribution.project) : null,
+            }
+          : null;
+        return [
+          {
+            provider: s.provider,
+            session: sessionKey(s.provider, s.sessionId),
+            hours,
+            ...amountsOf(s, (values) => values.filter(isHour)),
+            attribution,
+          },
+        ];
+      });
     const presence: readonly SessionPresence[] = summary.sessionPresence ?? [];
-    const sessionHours: SessionHours[] = presence.flatMap((s) => {
-      const isHour = (_: unknown, i: number) => UTC_HOUR.test(s.buckets[i]!);
-      const hours = s.buckets.filter(isHour);
-      if (!allowedProviderSet.has(s.provider) || hours.length === 0) return [];
-      const attribution = s.attribution
-        ? {
-            ...s.attribution,
-            project: s.attribution.project ? sanitizeProjectKey(s.attribution.project) : null,
-          }
-        : null;
-      return [
-        {
-          provider: s.provider,
-          session: sessionKey(s.provider, s.sessionId),
-          hours,
-          ...(s.tokens ? { tokens: s.tokens.filter(isHour) } : {}),
-          ...(s.firstAtMs ? { firstAtMs: s.firstAtMs.filter(isHour) } : {}),
-          attribution,
-        },
-      ];
-    });
+    const sessionHours: SessionHours[] = inHours(presence, (s, inHour) => ({
+      ...(s.tokens ? { tokens: inHour(s.tokens) } : {}),
+      ...(s.firstAtMs ? { firstAtMs: inHour(s.firstAtMs) } : {}),
+    }));
+    const toolHours: ToolHours[] = inHours(summary.toolPresence ?? [], (s, inHour) => ({
+      calls: inHour(s.calls),
+      results: inHour(s.results),
+      firstAtMs: inHour(s.firstAtMs),
+    }));
     const agents: Record<string, UploadedAgent> = {};
     for (const [id, { sessions: _sessions, childSessions: _children, ...agent }] of Object.entries(
       summary.agents ?? {},
@@ -644,6 +658,7 @@ export class AgentCollector {
       activityBuckets,
       ...(summary.projects ? { projects: sanitizeProjects(summary.projects) } : {}),
       ...(summary.sessionPresence ? { sessionHours } : {}),
+      ...(summary.toolPresence ? { toolHours } : {}),
       ...(summary.agents ? { agents } : {}),
       ...(limits ? { limits } : {}),
       sources,

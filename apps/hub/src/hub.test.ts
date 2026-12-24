@@ -1321,6 +1321,87 @@ describe("Usage reported by several machines", () => {
     }
   });
 
+  it("reports each session's tool calls per bucket, and leaves them all out while an hour names no sessions", () => {
+    const store = new HubStore({ dbPath: ":memory:" });
+    type Calls = readonly [hour: string, session: string, calls: number, results: number, firstAtMs: number];
+    const sent = (seq: number, work: readonly Calls[], coverage: Partial<IngestPayload["coverage"]> = {}, isNamed = true) => {
+      const payload = upload("alpha", seq, [
+        { hour: "2026-12-19T09", session: "aa", tokens: 5 },
+        ...work.map(([hour, , calls]) => ({ hour, calls })),
+      ]);
+      return {
+        ...payload,
+        coverage: { ...payload.coverage, ...coverage },
+        ...(isNamed
+          ? {
+              toolHours: work.map(([hour, session, calls, results, firstAtMs]) => ({
+                provider: "codex" as const,
+                session,
+                hours: [hour],
+                calls: [calls],
+                results: [results],
+                firstAtMs: [firstAtMs],
+                attribution: { project: "dir:demo", agent: "source:cli", inherited: false },
+              })),
+            }
+          : {}),
+      };
+    };
+    const read = (resolution: "hour" | "day", sessionPresence = true) =>
+      store.queryMachineUsage(
+        {
+          machineId: "alpha",
+          since: "2026-12-18T00:00:00.000Z",
+          until: "2026-12-20T00:00:00.000Z",
+          resolution,
+          timeZone: "UTC",
+          sessionPresence,
+        },
+        nowMs,
+      )!;
+    const session = {
+      provider: "codex",
+      sessionId: "tools-only",
+      attribution: { project: "dir:demo", agent: null, inherited: false },
+    } as const;
+    try {
+      store.ingest(sent(1, [["2026-12-19T10", "tools-only", 2, 30, 1000], ["2026-12-19T11", "tools-only", 1, 5, 2000]]), nowMs);
+      expect(read("day", false).toolPresence).toBeUndefined();
+      expect(read("day").toolPresence).toEqual([
+        { ...session, buckets: ["2026-12-19"], calls: [3], results: [35], firstAtMs: [1000] },
+      ]);
+      expect(read("day").sources[0]?.sessions).toBe(1);
+
+      store.ingest(sent(2, [["2026-12-19T10", "other", 9, 9, 1], ["2026-12-19T12", "tools-only", 4, 0, 3000]], { complete: false }), nowMs);
+      expect(read("hour").toolPresence).toEqual([
+        {
+          ...session,
+          buckets: ["2026-12-19T10", "2026-12-19T11", "2026-12-19T12"],
+          calls: [2, 1, 4],
+          results: [30, 5, 0],
+          firstAtMs: [1000, 2000, 3000],
+        },
+      ]);
+
+      store.ingest(sent(3, [["2026-12-19T10", "tools-only", 2, 30, 1000]], {}, false), nowMs);
+      expect(read("day").activityBuckets).toHaveLength(1);
+      expect(read("day").toolPresence).toBeUndefined();
+
+      store.ingest(sent(4, [["2026-12-19T10", "tools-only", 2, 30, 1000]], { complete: false, relabel: true }), nowMs);
+      expect(read("day").toolPresence).toEqual([
+        { ...session, buckets: ["2026-12-19"], calls: [2], results: [30], firstAtMs: [1000] },
+      ]);
+
+      store.ingest(sent(5, [["2026-12-19T10", "renamed", 2, 30, 1000]], { complete: false, relabel: true }), nowMs);
+      expect(read("day").toolPresence?.map((s) => s.sessionId)).toEqual(["renamed"]);
+
+      store.ingest(sent(6, []), nowMs);
+      expect(read("day").toolPresence).toEqual([]);
+    } finally {
+      store.close();
+    }
+  });
+
   it("without session hours drops only an identical copy, and never usage a later backfill left unnamed", () => {
     const legacy = (id: string, tokens: number) => upload(id, 1, [{ tokens }], { sessionHours: undefined });
     expect(count(legacy("windows", 100), legacy("wsl", 100)).tokens).toBe(100);

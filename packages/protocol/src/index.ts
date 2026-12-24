@@ -130,24 +130,27 @@ export const UtcActivityBucketSchema = ActivityBucket.extend({
 });
 export type UtcActivityBucket = z.infer<typeof UtcActivityBucketSchema>;
 
+const SessionInHours = z.object({
+  provider: UsageProvider,
+  session: z.string().min(1).max(64),
+  hours: z.array(UtcHourBucket).min(1),
+  /** Null when the session counts toward its provider only, as in the plugin. */
+  attribution: z
+    .object({
+      project: z.string().max(512).nullable(),
+      agent: z.string().max(128).nullable(),
+      inherited: z.boolean(),
+    })
+    .nullable(),
+});
+
 /** One session's UTC hours with counted records; `session` is a hash, never the raw id. */
-export const SessionHoursSchema = z
-  .object({
-    provider: UsageProvider,
-    session: z.string().min(1).max(64),
-    hours: z.array(UtcHourBucket).min(1),
+export const SessionHoursSchema = SessionInHours
+  .extend({
     /** Tokens counted in each of `hours`, in the same order. */
     tokens: z.array(z.number().int().nonnegative()).optional(),
     /** Epoch ms of the earliest record in each of `hours`, in the same order. */
     firstAtMs: z.array(z.number().int().nonnegative()).optional(),
-    /** Null when the session counts toward its provider only, as in the plugin. */
-    attribution: z
-      .object({
-        project: z.string().max(512).nullable(),
-        agent: z.string().max(128).nullable(),
-        inherited: z.boolean(),
-      })
-      .nullable(),
   })
   .refine(
     ({ hours, tokens = hours, firstAtMs = hours }) => tokens.length === hours.length && firstAtMs.length === hours.length,
@@ -157,6 +160,23 @@ export type SessionHours = z.infer<typeof SessionHoursSchema>;
 /** The Usage screen's view of `SessionHours`, at the summary's resolution. */
 export type SessionPresence = NonNullable<UsageSummary["sessionPresence"]>[number] &
   Pick<SessionHours, "tokens" | "firstAtMs">;
+
+/** One session's tool calls per UTC hour; a session here need not have counted usage. */
+export const ToolHoursSchema = SessionInHours
+  .extend({
+    calls: z.array(z.number().int().nonnegative()),
+    /** Result size of each hour's calls, as the plugin counts it. */
+    results: z.array(z.number().int().nonnegative()),
+    firstAtMs: z.array(z.number().int().nonnegative()),
+  })
+  .refine(
+    ({ hours, calls, results, firstAtMs }) => [calls, results, firstAtMs].every((values) => values.length === hours.length),
+    "calls, results and firstAtMs must have one entry per hour",
+  );
+export type ToolHours = z.infer<typeof ToolHoursSchema>;
+/** The Usage screen's view of `ToolHours`, at the summary's resolution. */
+export type ToolPresence = Omit<ToolHours, "session" | "hours"> & Pick<SessionPresence, "sessionId" | "buckets">;
+export type SessionSummary = UsageSummary & { readonly toolPresence?: ToolPresence[] | undefined };
 
 /** A Paseo agent's name and place; its session counts come from `sessionHours`. */
 export const UploadedAgentSchema = UsageAgent.omit({ sessions: true, childSessions: true });
@@ -226,6 +246,8 @@ export const IngestPayloadSchema = z.object({
   projects: z.record(z.string(), UsageProject).optional(),
   /** Absent from older agents; then session counts come from `sources` and `projects`. */
   sessionHours: z.array(SessionHoursSchema).optional(),
+  /** Absent when the agent's plugin does not name the sessions behind tool calls. */
+  toolHours: z.array(ToolHoursSchema).optional(),
   agents: z.record(z.string(), UploadedAgentSchema).optional(),
   /** Absent when the agent could not read limits; the Hub keeps the last reading. */
   limits: z.array(LimitsReadingSchema).max(256).optional(),
