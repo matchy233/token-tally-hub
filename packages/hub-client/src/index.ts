@@ -248,6 +248,7 @@ export function createHubClient(options: HubClientOptions): HubClient {
         until: query.until,
         resolution: query.resolution,
         timeZone: query.timeZone,
+        sessionPresence: query.sessionPresence ? "true" : undefined,
       });
       return request("GET", `/api/v1/usage-summary${qs}`, UsageSummary);
     },

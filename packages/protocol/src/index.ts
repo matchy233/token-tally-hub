@@ -131,20 +131,32 @@ export const UtcActivityBucketSchema = ActivityBucket.extend({
 export type UtcActivityBucket = z.infer<typeof UtcActivityBucketSchema>;
 
 /** One session's UTC hours with counted records; `session` is a hash, never the raw id. */
-export const SessionHoursSchema = z.object({
-  provider: UsageProvider,
-  session: z.string().min(1).max(64),
-  hours: z.array(UtcHourBucket).min(1),
-  /** Null when the session counts toward its provider only, as in the plugin. */
-  attribution: z
-    .object({
-      project: z.string().max(512).nullable(),
-      agent: z.string().max(128).nullable(),
-      inherited: z.boolean(),
-    })
-    .nullable(),
-});
+export const SessionHoursSchema = z
+  .object({
+    provider: UsageProvider,
+    session: z.string().min(1).max(64),
+    hours: z.array(UtcHourBucket).min(1),
+    /** Tokens counted in each of `hours`, in the same order. */
+    tokens: z.array(z.number().int().nonnegative()).optional(),
+    /** Epoch ms of the earliest record in each of `hours`, in the same order. */
+    firstAtMs: z.array(z.number().int().nonnegative()).optional(),
+    /** Null when the session counts toward its provider only, as in the plugin. */
+    attribution: z
+      .object({
+        project: z.string().max(512).nullable(),
+        agent: z.string().max(128).nullable(),
+        inherited: z.boolean(),
+      })
+      .nullable(),
+  })
+  .refine(
+    ({ hours, tokens = hours, firstAtMs = hours }) => tokens.length === hours.length && firstAtMs.length === hours.length,
+    "tokens and firstAtMs must have one entry per hour",
+  );
 export type SessionHours = z.infer<typeof SessionHoursSchema>;
+/** The Usage screen's view of `SessionHours`, at the summary's resolution. */
+export type SessionPresence = NonNullable<UsageSummary["sessionPresence"]>[number] &
+  Pick<SessionHours, "tokens" | "firstAtMs">;
 
 /** A Paseo agent's name and place; its session counts come from `sessionHours`. */
 export const UploadedAgentSchema = UsageAgent.omit({ sessions: true, childSessions: true });
@@ -300,13 +312,14 @@ export const MachinesPayloadSchema = z.object({
 export type MachinesPayload = z.infer<typeof MachinesPayloadSchema>;
 
 /** The Usage screen's summary request for one machine. */
-export const MachineUsageQuerySchema = UsageSummaryInput.omit({ refresh: true, sessionPresence: true }).extend({
+export const MachineUsageQuerySchema = UsageSummaryInput.omit({ refresh: true }).extend({
   machineId: MachineIdSchema,
+  sessionPresence: z.stringbool().optional(),
 });
 export type MachineUsageQuery = z.infer<typeof MachineUsageQuerySchema>;
 
 /** The Overview page's request; without a machine it covers all of them, copies counted once. */
-export const UsageOverviewQuerySchema = MachineUsageQuerySchema.partial({ machineId: true });
+export const UsageOverviewQuerySchema = MachineUsageQuerySchema.omit({ sessionPresence: true }).partial({ machineId: true });
 export type UsageOverviewQuery = z.infer<typeof UsageOverviewQuerySchema>;
 
 export const UsageOverviewBucketSchema = z.object({

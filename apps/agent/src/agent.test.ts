@@ -7,7 +7,7 @@ import { zstdCompressSync } from "node:zlib";
 import { afterEach, describe, expect, it } from "bun:test";
 import type { UsageService } from "paseo-token-tally/core";
 import type { HubClient } from "@token-tally/hub-client";
-import type { IngestPayload, LeaseRequest } from "@token-tally/protocol";
+import type { IngestPayload, LeaseRequest, SessionPresence } from "@token-tally/protocol";
 import { AgentCollector } from "./collector.js";
 import { resolveClaudeIdentity, resolveCodexIdentity } from "./identity.js";
 import { limitsFromUsageReports } from "./limits.js";
@@ -202,6 +202,17 @@ describe("Agent uploads for the Hub's Usage screen", () => {
         };
       },
     } as unknown as HubClient;
+    const sessionPresence: SessionPresence[] = [
+      {
+        provider: "claude",
+        sessionId: "raw-session-id",
+        buckets: ["2026-12-19T17", "2026-12-19T18"],
+        tokens: [40, 2],
+        firstAtMs: [1000, 2000],
+        attribution: { project: "git:x", agent: "ag-1", inherited: false },
+      },
+      { provider: "cursor", sessionId: "cursor-1", buckets: ["2026-12-19T18"], attribution: null },
+    ];
     const usageService: UsageService = {
       readSummary: async (input) => {
         asked.push(input);
@@ -223,15 +234,7 @@ describe("Agent uploads for the Hub's Usage screen", () => {
               childSessions: 0,
             },
           },
-          sessionPresence: [
-            {
-              provider: "claude",
-              sessionId: "raw-session-id",
-              buckets: ["2026-12-19T17", "2026-12-19T18"],
-              attribution: { project: "git:x", agent: "ag-1", inherited: false },
-            },
-            { provider: "cursor", sessionId: "cursor-1", buckets: ["2026-12-19T18"], attribution: null },
-          ],
+          sessionPresence,
           sources: [],
           pricing: { status: "cached", fetchedAt: null, knownModels: 0 },
           scanDurationMs: 1,
@@ -272,6 +275,8 @@ describe("Agent uploads for the Hub's Usage screen", () => {
     expect(hours).toMatchObject({
       provider: "claude",
       hours: ["2026-12-19T17", "2026-12-19T18"],
+      tokens: [40, 2],
+      firstAtMs: [1000, 2000],
       attribution: { project: "git:x", agent: "ag-1", inherited: false },
     });
     expect(hours!.session).toMatch(/^[a-f0-9]{32}$/);

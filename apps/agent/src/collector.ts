@@ -31,6 +31,7 @@ import {
   type LimitsReading,
   type MachineSourceMetadata,
   type SessionHours,
+  type SessionPresence,
   type UploadedAgent,
   type QuotaSnapshotInput,
   UsageProvider,
@@ -542,8 +543,10 @@ export class AgentCollector {
         (a): a is UtcActivityBucket => allowedProviderSet.has(a.provider) && UTC_HOUR.test(a.bucket),
       )
       .map((a) => (a.project ? { ...a, project: sanitizeProjectKey(a.project) } : a));
-    const sessionHours: SessionHours[] = (summary.sessionPresence ?? []).flatMap((s) => {
-      const hours = s.buckets.filter((bucket) => UTC_HOUR.test(bucket));
+    const presence: readonly SessionPresence[] = summary.sessionPresence ?? [];
+    const sessionHours: SessionHours[] = presence.flatMap((s) => {
+      const isHour = (_: unknown, i: number) => UTC_HOUR.test(s.buckets[i]!);
+      const hours = s.buckets.filter(isHour);
       if (!allowedProviderSet.has(s.provider) || hours.length === 0) return [];
       const attribution = s.attribution
         ? {
@@ -556,6 +559,8 @@ export class AgentCollector {
           provider: s.provider,
           session: sessionKey(s.provider, s.sessionId),
           hours,
+          ...(s.tokens ? { tokens: s.tokens.filter(isHour) } : {}),
+          ...(s.firstAtMs ? { firstAtMs: s.firstAtMs.filter(isHour) } : {}),
           attribution,
         },
       ];

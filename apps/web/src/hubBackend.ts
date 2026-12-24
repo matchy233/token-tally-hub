@@ -154,6 +154,7 @@ export function hubUsageBackend(client: HubClient, listed: MachinesPayload): Usa
         until: input.until,
         resolution: input.resolution,
         timeZone: input.timeZone,
+        sessionPresence: input.sessionPresence,
       }),
     readLimits: async () => {
       const [read, history] = await Promise.all([

@@ -19,6 +19,7 @@ import {
   type LeaseResponse,
   type MachineSummary,
   isSourceAgent,
+  type SessionPresence,
   sourceOfAgent,
   type MachineUsageQuery,
   type UsageOverview,
@@ -467,6 +468,8 @@ export class HubStore {
         project TEXT,
         agent TEXT,
         inherited INTEGER NOT NULL DEFAULT 0,
+        tokens INTEGER,
+        first_at_ms INTEGER,
         PRIMARY KEY (machine_id, provider, bucket_ms, session)
       );
       CREATE INDEX IF NOT EXISTS idx_session_hours_range
@@ -524,6 +527,8 @@ export class HubStore {
     this.ensureColumn("activity_buckets", "duration_count", "INTEGER");
     this.ensureColumn("activity_buckets", "est_input_tokens", "INTEGER NOT NULL DEFAULT 0");
     this.ensureColumn("activity_buckets", "est_output_tokens", "INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("session_hours", "tokens", "INTEGER");
+    this.ensureColumn("session_hours", "first_at_ms", "INTEGER");
   }
 
   close(): void {
@@ -617,13 +622,11 @@ export class HubStore {
           }
         }
 
-        let relabelled: ReadonlySet<string> = new Set();
         if (!payload.coverage.complete && payload.coverage.relabel) {
-          const cleared = this.clearRelabelledHours(payload, writableProviders, sinceMs, untilMs);
-          relabelled = cleared.usageHours;
-          hoursKept = cleared.kept;
+          hoursKept = this.clearRelabelledHours(payload, writableProviders, sinceMs, untilMs);
         }
-        usageBucketsReplaced = this.writeUsageBuckets(payload, writableProviders, sinceMs, untilMs);
+        const usage = this.writeUsageBuckets(payload, writableProviders, sinceMs, untilMs);
+        usageBucketsReplaced = usage.written;
         activityBucketsReplaced = this.writeActivityBuckets(payload, writableProviders, sinceMs, untilMs);
 
         if (payload.coverage.complete) {
@@ -633,7 +636,7 @@ export class HubStore {
           this.writeProjects(payload.machineId, payload.projects, payload.coverage.complete, nowMs);
         }
         if (payload.sessionHours) {
-          this.writeSessionHours(payload, writableProviders, sinceMs, untilMs, relabelled);
+          this.writeSessionHours(payload, writableProviders, sinceMs, untilMs, usage.filledHours);
         }
         if (payload.agents) this.upsertAgents(payload.machineId, payload.agents, nowMs);
         if (payload.coverage.complete && payload.limits) {
@@ -677,13 +680,13 @@ export class HubStore {
     };
   }
 
-  /** Empties the hours a relabelling upload may replace; the bucket writes then fill them again. */
+  /** Empties the hours a relabelling upload may replace, for the bucket writes to fill; returns how many stay. */
   private clearRelabelledHours(
     payload: IngestPayload,
     writableProviders: ReadonlySet<UsageProvider>,
     sinceMs: number,
     untilMs: number,
-  ): { readonly usageHours: ReadonlySet<string>; readonly kept: number } {
+  ): number {
     const range = [sinceMs, untilMs, payload.machineId] as const;
     const hourOf = (row: { readonly provider: string; readonly bucket_utc: string }) => `${row.provider}\0${row.bucket_utc}`;
     const usage = splitStoredHours(
@@ -734,7 +737,7 @@ export class HubStore {
       const clear = this.db.prepare(`DELETE FROM ${table} WHERE machine_id = ? AND provider = ? AND bucket_utc = ?`);
       for (const hour of hours) clear.run(payload.machineId, ...(hour.split("\0") as [string, string]));
     }
-    return { usageHours: usage.replaceable, kept: new Set([...usage.kept, ...activity.kept]).size };
+    return new Set([...usage.kept, ...activity.kept]).size;
   }
 
   private writeUsageBuckets(
@@ -742,7 +745,7 @@ export class HubStore {
     writableProviders: ReadonlySet<UsageProvider>,
     sinceMs: number,
     untilMs: number,
-  ): number {
+  ): { readonly written: number; readonly filledHours: ReadonlySet<string> } {
     const upsertUsage = this.db.prepare(`
       INSERT INTO usage_buckets (
         machine_id, provider, bucket_utc, bucket_ms, model, project, agent,
@@ -787,11 +790,12 @@ export class HubStore {
         AND records = ? AND cached_input_tokens = ?
     `);
     const existingHours = new Map<string, boolean>();
+    const filledHours = new Set<string>();
     let written = 0;
 
     for (const b of coalesceIngestUsageBuckets(payload.usageBuckets, writableProviders, sinceMs, untilMs)) {
+      const hourKey = `${b.provider}\0${b.bucket}`;
       if (!payload.coverage.complete) {
-        const hourKey = `${b.provider}\0${b.bucket}`;
         let hadRows = existingHours.get(hourKey);
         if (hadRows === undefined) {
           hadRows = Boolean(hasUsageHour.get(payload.machineId, b.provider, b.bucket));
@@ -844,9 +848,10 @@ export class HubStore {
         b.ultrafastCostUsd,
         b.speedPremiumUsd,
       );
+      filledHours.add(hourKey);
       written += 1;
     }
-    return written;
+    return { written, filledHours };
   }
 
   private writeActivityBuckets(
@@ -1088,7 +1093,7 @@ export class HubStore {
     providers: ReadonlySet<UsageProvider>,
     sinceMs: number,
     untilMs: number,
-    relabelled: ReadonlySet<string>,
+    filledHours: ReadonlySet<string>,
   ): void {
     if (payload.coverage.complete) {
       const clear = this.db.prepare(
@@ -1099,19 +1104,20 @@ export class HubStore {
     const insertOr = (conflict: "REPLACE" | "IGNORE") =>
       this.db.prepare(`
         INSERT OR ${conflict} INTO session_hours (
-          machine_id, provider, bucket_ms, session, attributed, project, agent, inherited
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+          machine_id, provider, bucket_ms, session, attributed, project, agent, inherited, tokens, first_at_ms
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
     const replace = insertOr("REPLACE");
     const addMissing = insertOr("IGNORE");
     for (const entry of payload.sessionHours ?? []) {
       if (!providers.has(entry.provider)) continue;
       const { attribution } = entry;
-      for (const hour of entry.hours) {
+      for (const [i, hour] of entry.hours.entries()) {
         const bucketMs = parseUtcHourBucketMs(hour);
         if (bucketMs < sinceMs || bucketMs >= untilMs) continue;
-        const isNewer = payload.coverage.complete || relabelled.has(`${entry.provider}\0${hour}`);
-        (isNewer ? replace : addMissing).run(
+        // Amounts must describe the stored usage, so an hour that kept its rows takes none from this upload.
+        const isFilled = payload.coverage.complete || filledHours.has(`${entry.provider}\0${hour}`);
+        (isFilled ? replace : addMissing).run(
           payload.machineId,
           entry.provider,
           bucketMs,
@@ -1120,6 +1126,8 @@ export class HubStore {
           attribution?.project ? sanitizeProjectKey(attribution.project) : null,
           attribution?.agent ?? null,
           attribution?.inherited ? 1 : 0,
+          isFilled ? (entry.tokens?.[i] ?? null) : null,
+          isFilled ? (entry.firstAtMs?.[i] ?? null) : null,
         );
       }
     }
@@ -1234,6 +1242,71 @@ export class HubStore {
       ),
       outside: Number(outside.n),
     };
+  }
+
+  /** The window's sessions per bucket; amounts are left out of a session with an hour that has none stored. */
+  private loadSessionPresence(query: MachineUsageQuery, sinceMs: number, untilMs: number): SessionPresence[] {
+    const rows = this.db
+      .prepare(
+        `SELECT provider, session, bucket_ms, attributed, project, agent, inherited, tokens, first_at_ms
+         FROM session_hours WHERE machine_id = ? AND bucket_ms >= ? AND bucket_ms < ? ORDER BY bucket_ms`,
+      )
+      .iterate(query.machineId, sinceMs, untilMs) as unknown as Iterable<{
+      provider: UsageProvider;
+      session: string;
+      bucket_ms: number;
+      attributed: number;
+      project: string | null;
+      agent: string | null;
+      inherited: number;
+      tokens: number | null;
+      first_at_ms: number | null;
+    }>;
+    const sessions = new Map<
+      string,
+      {
+        readonly session: Pick<SessionPresence, "provider" | "sessionId" | "attribution">;
+        readonly buckets: Map<string, { tokens: number; firstAtMs: number }>;
+        isKnown: boolean;
+      }
+    >();
+    const bucketOf = new Map<number, string>();
+    for (const row of rows) {
+      const bucketMs = Number(row.bucket_ms);
+      let bucket = bucketOf.get(bucketMs);
+      if (bucket === undefined) {
+        bucket = formatBucketInTimeZone(bucketMs, query.timeZone, query.resolution);
+        bucketOf.set(bucketMs, bucket);
+      }
+      const attribution = row.attributed
+        ? {
+            project: row.project ? sanitizeProjectKey(row.project) : null,
+            agent: row.agent && !isSourceAgent(row.agent) ? row.agent : null,
+            inherited: Boolean(row.inherited),
+          }
+        : null;
+      const key = JSON.stringify([row.provider, row.session, attribution]);
+      let held = sessions.get(key);
+      if (!held) {
+        held = { session: { provider: row.provider, sessionId: row.session, attribution }, buckets: new Map(), isKnown: true };
+        sessions.set(key, held);
+      }
+      if (row.tokens === null || row.first_at_ms === null) held.isKnown = false;
+      const inBucket = held.buckets.get(bucket) ?? { tokens: 0, firstAtMs: Infinity };
+      inBucket.tokens += Number(row.tokens);
+      inBucket.firstAtMs = Math.min(inBucket.firstAtMs, Number(row.first_at_ms));
+      held.buckets.set(bucket, inBucket);
+    }
+    return [...sessions.values()].map(({ session, buckets, isKnown }) => ({
+      ...session,
+      buckets: [...buckets.keys()],
+      ...(isKnown
+        ? {
+            tokens: [...buckets.values()].map((b) => b.tokens),
+            firstAtMs: [...buckets.values()].map((b) => b.firstAtMs),
+          }
+        : {}),
+    }));
   }
 
   private loadAgents(machineId: string, ids: ReadonlySet<string>): Map<string, Omit<UsageAgent, "sessions" | "childSessions">> {
@@ -1721,6 +1794,7 @@ export class HubStore {
       ),
       agents,
       outsideSessions: sessions.outside,
+      ...(query.sessionPresence ? { sessionPresence: this.loadSessionPresence(query, sinceMs, untilMs) } : {}),
     };
   }
 

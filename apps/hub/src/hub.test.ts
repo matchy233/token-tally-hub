@@ -1253,6 +1253,74 @@ describe("Usage reported by several machines", () => {
     ).toBe(3);
   });
 
+  it("reports each session's tokens and first record per bucket, and leaves them out where unknown", async () => {
+    const store = new HubStore({ dbPath: ":memory:" });
+    const config = { ...loadHubConfig({}, process.cwd()), port: 0 };
+    const server = createHubHttpServer({ store, config, now: () => nowMs });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("Expected TCP address");
+    const sent = (seq: number, hours: ReadonlyArray<[hour: string, tokens: number, firstAtMs: number]>, complete = true) => {
+      const payload = upload("alpha", seq, hours.map(([hour, tokens]) => ({ hour, session: "aa", tokens })));
+      return {
+        ...payload,
+        coverage: { ...payload.coverage, complete },
+        sessionHours: payload.sessionHours!.map((s) => ({
+          ...s,
+          attribution: { project: "dir:demo", agent: "source:cli", inherited: false },
+          tokens: hours.map(([, tokens]) => tokens),
+          firstAtMs: hours.map(([, , at]) => at),
+        })),
+      };
+    };
+    // Read without the client: the installed plugin's schema may not know the newer fields yet.
+    const presence = async (resolution: "hour" | "day", asked = "true") => {
+      const query = new URLSearchParams({
+        machineId: "alpha",
+        since: "2026-12-18T00:00:00.000Z",
+        until: "2026-12-20T00:00:00.000Z",
+        resolution,
+        timeZone: "UTC",
+        sessionPresence: asked,
+      });
+      const res = await fetch(`http://127.0.0.1:${address.port}/api/v1/usage-summary?${query}`);
+      return ((await res.json()) as { sessionPresence?: unknown }).sessionPresence;
+    };
+    const session = {
+      provider: "codex",
+      sessionId: "aa".padEnd(32, "0"),
+      attribution: { project: "dir:demo", agent: null, inherited: false },
+    };
+    try {
+      store.ingest(sent(1, [["2026-12-19T10", 5, 1000], ["2026-12-19T11", 7, 2000]]), nowMs);
+      expect(await presence("day", "false")).toBeUndefined();
+      expect(await presence("day")).toEqual([{ ...session, buckets: ["2026-12-19"], tokens: [12], firstAtMs: [1000] }]);
+
+      store.ingest(sent(2, [["2026-12-18T10", 3, 500], ["2026-12-19T10", 99, 1]], false), nowMs);
+      expect(await presence("hour")).toEqual([
+        {
+          ...session,
+          buckets: ["2026-12-18T10", "2026-12-19T10", "2026-12-19T11"],
+          tokens: [3, 5, 7],
+          firstAtMs: [500, 1000, 2000],
+        },
+      ]);
+
+      store.ingest(upload("alpha", 3, [{ hour: "2026-12-19T10", session: "aa", tokens: 5 }]), nowMs);
+      expect(await presence("day")).toEqual([
+        { ...session, buckets: ["2026-12-19"] },
+      ]);
+
+      store.ingest(sent(4, [["2026-12-19T10", 5, 1000], ["2026-12-19T11", 7, 2000]], false), nowMs);
+      expect(await presence("hour")).toEqual([
+        { ...session, buckets: ["2026-12-19T10", "2026-12-19T11"] },
+      ]);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      store.close();
+    }
+  });
+
   it("without session hours drops only an identical copy, and never usage a later backfill left unnamed", () => {
     const legacy = (id: string, tokens: number) => upload(id, 1, [{ tokens }], { sessionHours: undefined });
     expect(count(legacy("windows", 100), legacy("wsl", 100)).tokens).toBe(100);
