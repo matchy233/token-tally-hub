@@ -36,6 +36,7 @@ import {
   type WidgetPeriodTotals,
   type WidgetProviderShare,
 } from "@token-tally/protocol";
+import { findDuplicates, type Duplicates, type SessionHourRow } from "./dedupe.js";
 import {
   formatBucketInTimeZone,
   resolveRangeWindow,
@@ -226,7 +227,7 @@ export interface HubStoreOptions {
   readonly machineOnlineWindowMs?: number;
 }
 
-interface RawUsageRow {
+export interface RawUsageRow {
   machine_id: string;
   provider: UsageProvider;
   bucket_utc: string;
@@ -254,7 +255,7 @@ interface RawUsageRow {
   speed_premium_usd: number;
 }
 
-interface RawActivityRow {
+export interface RawActivityRow {
   machine_id: string;
   provider: UsageProvider;
   bucket_utc: string;
@@ -272,7 +273,7 @@ interface RawActivityRow {
   est_output_tokens: number;
 }
 
-interface RawSourceRow {
+export interface RawSourceRow {
   machine_id: string;
   provider: UsageProvider;
   source_id: string;
@@ -1256,77 +1257,65 @@ export class HubStore {
     }));
   }
 
-  /**
-   * Computes suppressed `(machineId, provider)` pairs due to shared transcript stores
-   * or shared cloud accounts (e.g., Cursor logged into the same account on multiple machines) (P1-3).
-   */
-  private resolveDeduplication(): {
-    readonly suppressed: Set<string>;
-    readonly notes: string[];
-  } {
-    const sources = this.db
+  /** Usage and activity several machines report for the same sessions, for rows in [sinceMs, untilMs). */
+  private findDuplicateRows(
+    usage: readonly RawUsageRow[],
+    activity: readonly RawActivityRow[],
+    sinceMs: number,
+    untilMs: number,
+  ): Duplicates {
+    const sessionHours = this.db
       .prepare(
-        `SELECT machine_id, provider, source_id, store_id, account_id, status, sessions, scanned_files, message, updated_at_ms
-         FROM machine_sources
-         WHERE status = 'ok'`,
+        `SELECT machine_id, provider, bucket_ms, session, project, agent FROM session_hours
+         WHERE bucket_ms >= ? AND bucket_ms < ?`,
       )
-      .all() as unknown as RawSourceRow[];
+      .all(sinceMs - HOUR_MS, untilMs + HOUR_MS) as unknown as SessionHourRow[];
+    return findDuplicates({ usage, activity, sessionHours, sources: this.loadSources() });
+  }
 
-    const suppressed = new Set<string>();
-    const notes: string[] = [];
-
-    const byStore = new Map<string, RawSourceRow[]>();
-    const byAccount = new Map<string, RawSourceRow[]>();
-
-    for (const s of sources) {
-      if (s.store_id) {
-        const key = `${s.provider}\0${s.store_id}`;
-        const list = byStore.get(key) ?? [];
-        list.push(s);
-        byStore.set(key, list);
-      }
-      if (s.account_id) {
-        const key = `${s.provider}\0${s.account_id}`;
-        const list = byAccount.get(key) ?? [];
-        list.push(s);
-        byAccount.set(key, list);
-      }
+  /**
+   * Sessions of all machines together. A session several machines report counts once; a machine that
+   * never sent session hours adds the counts it last reported.
+   */
+  private countSessionsOnce(
+    sources: readonly ProviderSource[],
+    projects: Readonly<Record<string, UsageProject>>,
+    rawSources: readonly RawSourceRow[],
+    rawProjects: readonly RawProjectRow[],
+    sinceMs: number,
+    untilMs: number,
+  ): { readonly sources: ProviderSource[]; readonly projects: Record<string, UsageProject> } {
+    const sent = new Set(
+      (this.db.prepare(`SELECT DISTINCT machine_id FROM session_hours`).all() as unknown as Array<{ machine_id: string }>).map(
+        (r) => r.machine_id,
+      ),
+    );
+    if (sent.size === 0) return { sources: [...sources], projects: { ...projects } };
+    const distinct = (column: "provider" | "project") =>
+      new Map(
+        (
+          this.db
+            .prepare(
+              `SELECT ${column} AS key, COUNT(DISTINCT session) AS n FROM session_hours
+               WHERE bucket_ms >= ? AND bucket_ms < ? AND ${column} IS NOT NULL GROUP BY ${column}`,
+            )
+            .all(sinceMs, untilMs) as unknown as Array<{ key: string; n: number }>
+        ).map((r) => [r.key, Number(r.n)]),
+      );
+    const byProvider = distinct("provider");
+    for (const s of rawSources) {
+      if (!sent.has(s.machine_id)) byProvider.set(s.provider, (byProvider.get(s.provider) ?? 0) + Number(s.sessions));
     }
-
-    const dedupeGroups = (groups: Map<string, RawSourceRow[]>, kind: "store" | "account") => {
-      for (const [key, list] of groups) {
-        const distinctMachines = new Map<string, RawSourceRow>();
-        for (const row of list) {
-          const prev = distinctMachines.get(row.machine_id);
-          if (!prev || Number(row.updated_at_ms) > Number(prev.updated_at_ms)) {
-            distinctMachines.set(row.machine_id, row);
-          }
-        }
-        if (distinctMachines.size <= 1) continue;
-        const ranked = [...distinctMachines.values()].sort(
-          (a, b) =>
-            Number(b.updated_at_ms) - Number(a.updated_at_ms) ||
-            a.machine_id.localeCompare(b.machine_id),
-        );
-        const winner = ranked[0]!;
-        const provider = key.split("\0")[0]!;
-        for (let i = 1; i < ranked.length; i += 1) {
-          const loser = ranked[i]!;
-          const pairKey = `${loser.machine_id}\0${provider}`;
-          if (!suppressed.has(pairKey)) {
-            suppressed.add(pairKey);
-            notes.push(
-              `Deduplicated ${provider} (${kind} match): kept ${winner.machine_id}, suppressed ${loser.machine_id}.`,
-            );
-          }
-        }
-      }
+    const byProject = distinct("project");
+    for (const p of rawProjects) {
+      if (!sent.has(p.machine_id)) byProject.set(p.project_key, (byProject.get(p.project_key) ?? 0) + Number(p.sessions));
+    }
+    return {
+      sources: sources.map((s) => ({ ...s, sessions: byProvider.get(s.provider) ?? 0 })),
+      projects: Object.fromEntries(
+        Object.entries(projects).map(([key, p]) => [key, { ...p, sessions: byProject.get(key) ?? 0 }]),
+      ),
     };
-
-    dedupeGroups(byStore, "store");
-    dedupeGroups(byAccount, "account");
-
-    return { suppressed, notes };
   }
 
   private loadUsageRows(sinceMs: number, untilMs: number, machineId?: string, provider?: UsageProvider): RawUsageRow[] {
@@ -1657,11 +1646,10 @@ export class HubStore {
   queryDashboard(query: ParsedDashboardQuery, nowMs: number = Date.now()): DashboardPayload {
     const { sinceMs, untilMs, resolution } = resolveRangeWindow(query.range, nowMs, query.tz);
     const machines = this.listMachines(nowMs);
-    const { suppressed, notes } = this.resolveDeduplication();
 
     const rawUsage = this.loadUsageRows(sinceMs, untilMs, query.machineId, query.provider);
     const rawActivity = this.loadActivityRows(sinceMs, untilMs, query.machineId, query.provider);
-    const rawSources = this.loadSources();
+    const rawSources = this.loadSources(query.machineId);
     const rawProjects = this.loadProjects(query.machineId);
 
     const mergedProjects: Record<string, UsageProject> = {};
@@ -1689,26 +1677,24 @@ export class HubStore {
       }
     }
 
-    // Apply cross-machine dedupe only when querying across all machines (not when filtered to 1 machine).
-    const dedupedUsage = query.machineId
-      ? rawUsage
-      : rawUsage.filter((r) => !suppressed.has(`${r.machine_id}\0${r.provider}`));
-    const dedupedActivity = query.machineId
-      ? rawActivity
-      : rawActivity.filter((r) => !suppressed.has(`${r.machine_id}\0${r.provider}`));
-    const dedupedSources = query.machineId
-      ? rawSources.filter((s) => s.machine_id === query.machineId)
-      : rawSources.filter((s) => !suppressed.has(`${s.machine_id}\0${s.provider}`));
-
-    const summary = this.buildUsageSummary(
-      dedupedUsage,
-      dedupedActivity,
-      dedupedSources,
+    const duplicates = query.machineId ? null : this.findDuplicateRows(rawUsage, rawActivity, sinceMs, untilMs);
+    const isCounted = (row: RawUsageRow | RawActivityRow) => !duplicates?.isDuplicate(row);
+    const combined = this.buildUsageSummary(
+      rawUsage.filter(isCounted),
+      rawActivity.filter(isCounted),
+      rawSources,
       mergedProjects,
       query.tz,
       resolution,
       nowMs,
     );
+
+    const summary = query.machineId
+      ? combined
+      : {
+          ...combined,
+          ...this.countSessionsOnce(combined.sources, mergedProjects, rawSources, rawProjects, sinceMs, untilMs),
+        };
 
     const perMachine: Record<string, UsageSummary> = {};
     for (const m of machines) {
@@ -1744,7 +1730,7 @@ export class HubStore {
       summary,
       perMachine,
       quotaHistory,
-      dedupeNotes: query.machineId ? [] : notes,
+      dedupeNotes: duplicates?.notes ?? [],
     };
   }
 
@@ -1755,13 +1741,11 @@ export class HubStore {
     const last30dStartMs = shiftLocalDayStartMs(nowMs, query.tz, -29);
     const untilMs = Math.ceil(nowMs / HOUR_MS) * HOUR_MS;
 
-    const { suppressed } = this.resolveDeduplication();
-    const rawUsage = this.loadUsageRows(last30dStartMs, untilMs).filter(
-      (r) => !suppressed.has(`${r.machine_id}\0${r.provider}`),
-    );
-    const rawActivity7d = this.loadActivityRows(last7dStartMs, untilMs).filter(
-      (r) => !suppressed.has(`${r.machine_id}\0${r.provider}`),
-    );
+    const allUsage = this.loadUsageRows(last30dStartMs, untilMs);
+    const allActivity7d = this.loadActivityRows(last7dStartMs, untilMs);
+    const { isDuplicate } = this.findDuplicateRows(allUsage, allActivity7d, last30dStartMs, untilMs);
+    const rawUsage = allUsage.filter((r) => !isDuplicate(r));
+    const rawActivity7d = allActivity7d.filter((r) => !isDuplicate(r));
 
     let today = emptyPeriodTotals();
     let last7d = emptyPeriodTotals();

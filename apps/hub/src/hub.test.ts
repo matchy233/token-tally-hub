@@ -1110,6 +1110,167 @@ describe("HubStore correctness (P1-1..P1-4, P2-1)", () => {
   });
 });
 
+describe("Usage reported by several machines", () => {
+  const nowMs = Date.parse("2026-12-19T20:00:00.000Z");
+  const T17 = "2026-12-19T17";
+
+  interface Work {
+    readonly hour?: string;
+    readonly session?: string;
+    readonly project?: string;
+    readonly tokens?: number;
+    readonly calls?: number;
+  }
+
+  /** One upload of a machine's whole Codex folder; `storeId` is what the plugin derives from old file names. */
+  function upload(machineId: string, seq: number, work: readonly Work[], extra: Partial<IngestPayload> = {}) {
+    const usage = work.filter((w) => w.tokens !== undefined);
+    const sum = new Map<string, number>();
+    const at = (w: Work) => `${w.hour ?? T17}|${w.project ?? "dir:demo"}`;
+    for (const w of usage) sum.set(at(w), (sum.get(at(w)) ?? 0) + w.tokens!);
+    const sessions = new Map<string, Work & { hours: Set<string> }>();
+    for (const w of usage) {
+      if (!w.session) continue;
+      const held = sessions.get(w.session) ?? { ...w, hours: new Set<string>() };
+      held.hours.add(w.hour ?? T17);
+      sessions.set(w.session, held);
+    }
+    const template = makeIngest().usageBuckets[0]!;
+    return makeIngest({
+      machineId,
+      seq,
+      coverage: { sinceUtc: "2026-12-10T00:00:00.000Z", untilUtc: "2026-12-19T20:00:00.000Z", complete: true },
+      providers: ["codex"],
+      usageBuckets: [...sum].map(([key, tokens]) => ({
+        ...template,
+        provider: "codex" as const,
+        bucket: key.split("|")[0]!,
+        project: key.split("|")[1]!,
+        totals: { uncachedInputTokens: tokens, cachedInputTokens: 0, cacheCreationTokens: 0, outputTokens: 0, reasoningTokens: 0 },
+        costUsd: tokens / 1000,
+      })),
+      activityBuckets: work
+        .filter((w) => w.calls !== undefined)
+        .map((w) => ({
+          bucket: w.hour ?? T17,
+          provider: "codex" as const,
+          project: w.project ?? "dir:demo",
+          kind: "tool" as const,
+          name: "shell",
+          calls: w.calls!,
+          errors: 0,
+        })),
+      sessionHours: [...sessions].map(([session, w]) => ({
+        provider: "codex" as const,
+        session: session.padEnd(32, "0"),
+        hours: [...w.hours],
+        attribution: { project: w.project ?? "dir:demo", agent: null, inherited: false },
+      })),
+      sources: [{ provider: "codex", sourceId: "codex", storeId: "same-old-files", status: "ok", sessions: sessions.size, scannedFiles: 1 }],
+      ...extra,
+    });
+  }
+
+  function totals(store: HubStore) {
+    const dash = store.queryDashboard({ range: "7d", tz: "UTC", quotaDays: 30 }, nowMs);
+    const widget = store.queryWidget({ tz: "UTC", quotaDays: 30 }, nowMs);
+    const tokens = dash.summary.buckets.reduce((sum, b) => sum + b.totals.uncachedInputTokens, 0);
+    const calls = (dash.summary.activityBuckets ?? []).reduce((sum, a) => sum + a.calls, 0);
+    expect(widget.last7d.totalTokens).toBe(tokens);
+    expect(widget.activityLast7d.totalCalls).toBe(calls);
+    return { tokens, calls, sessions: dash.summary.sources.find((s) => s.provider === "codex")?.sessions, notes: dash.dedupeNotes.length };
+  }
+
+  function count(...uploads: IngestPayload[]) {
+    const store = new HubStore({ dbPath: ":memory:" });
+    try {
+      for (const payload of uploads) store.ingest(payload, nowMs);
+      return totals(store);
+    } finally {
+      store.close();
+    }
+  }
+
+  it("keeps each machine's own sessions next to history they share, whatever the upload order", () => {
+    const old = { hour: "2026-12-15T10", session: "aa", tokens: 32, calls: 2 };
+    const alpha = [old, { session: "bb", tokens: 100, calls: 1 }];
+    const beta = [old, { session: "cc", tokens: 200, calls: 1 }];
+    const store = new HubStore({ dbPath: ":memory:" });
+    try {
+      store.ingest(upload("alpha", 1, alpha), nowMs);
+      for (const seq of [1, 2, 3]) {
+        store.ingest(upload("beta", seq, beta), nowMs + seq * 2000);
+        expect(totals(store)).toEqual({ tokens: 332, calls: 4, sessions: 3, notes: 1 });
+        store.ingest(upload("alpha", seq + 1, alpha), nowMs + seq * 2000 + 1000);
+        expect(totals(store)).toEqual({ tokens: 332, calls: 4, sessions: 3, notes: 1 });
+      }
+    } finally {
+      store.close();
+    }
+  });
+
+  it("counts one folder read by two machines once, also when one of them scanned earlier", () => {
+    const early = upload("windows", 1, [{ session: "aa", tokens: 100, calls: 1 }]);
+    const late = upload("wsl", 1, [{ session: "aa", tokens: 400, calls: 3 }, { session: "bb", tokens: 50, calls: 1 }]);
+    const expected = { tokens: 450, sessions: 2, notes: 1 };
+    expect(count(early, late)).toMatchObject(expected);
+    expect(count(late, early)).toMatchObject(expected);
+  });
+
+  it("splits shared and unique sessions of one hour by project", () => {
+    const shared = { session: "aa", project: "dir:shared", tokens: 1000 };
+    expect(
+      count(
+        upload("alpha", 1, [shared, { session: "bb", project: "dir:one", tokens: 100 }]),
+        upload("beta", 1, [shared, { session: "cc", project: "dir:two", tokens: 200 }]),
+      ).tokens,
+    ).toBe(1300);
+  });
+
+  it("keeps the newest copy of a session when an older copy sits beside other work", () => {
+    expect(
+      count(
+        upload("alpha", 1, [{ session: "aa", tokens: 100 }, { session: "bb", project: "dir:other", tokens: 20 }]),
+        upload("beta", 1, [{ session: "aa", tokens: 150 }]),
+        upload("gamma", 1, [{ session: "aa", tokens: 200 }]),
+      ).tokens,
+    ).toBe(220);
+  });
+
+  it("matches a tool call in an hour without usage through the session's neighbouring hour", () => {
+    const before = { hour: "2026-12-19T16", tokens: 10 };
+    expect(
+      count(
+        upload("windows", 1, [{ ...before, session: "aa" }, { calls: 1 }]),
+        upload("wsl", 1, [{ ...before, session: "aa" }, { calls: 2 }]),
+      ).calls,
+    ).toBe(2);
+    expect(
+      count(
+        upload("alpha", 1, [{ ...before, session: "aa" }, { calls: 1 }]),
+        upload("beta", 1, [{ ...before, session: "bb" }, { calls: 2 }]),
+      ).calls,
+    ).toBe(3);
+  });
+
+  it("without session hours drops only an identical copy, and never usage a later backfill left unnamed", () => {
+    const legacy = (id: string, tokens: number) => upload(id, 1, [{ tokens }], { sessionHours: undefined });
+    expect(count(legacy("windows", 100), legacy("wsl", 100)).tokens).toBe(100);
+    expect(count(legacy("alpha", 100), legacy("beta", 200)).tokens).toBe(300);
+
+    const kept = { session: "aa", tokens: 100 };
+    const lost = { session: "bb", project: "dir:gone", tokens: 200 };
+    const backfill = upload("alpha", 2, [kept]);
+    expect(
+      count(
+        upload("alpha", 1, [kept, lost], { sessionHours: undefined }),
+        { ...backfill, coverage: { ...backfill.coverage, complete: false } },
+        upload("beta", 1, [kept, { session: "cc", tokens: 50 }]),
+      ).tokens,
+    ).toBe(350);
+  });
+});
+
 describe("Hub HTTP server split-token auth & end-to-end client", () => {
   it("enforces separate ingest and read tokens over HTTP", async () => {
     const store = new HubStore({ dbPath: ":memory:" });
