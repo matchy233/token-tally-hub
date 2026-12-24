@@ -35,6 +35,15 @@ describe("shapeOverview", () => {
     ]);
   });
 
+  it("ranks harnesses by cost, not by name", () => {
+    const buckets: UsageOverviewBucket[] = [
+      { bucket: "2026-12-21", provider: "claude", source: "cli", costUsd: 1, tokens: 1 },
+      { bucket: "2026-12-21", provider: "pi", source: "cli", costUsd: 9, tokens: 1 },
+    ];
+    const view = shapeOverview(buckets, PERIODS, "cost", "harness");
+    expect(view.table.rows.map((row) => row.harness)).toEqual(["pi", "claude"]);
+  });
+
   it("crosses harness with source, whichever one the chart shows", () => {
     for (const dimension of ["harness", "source"] as const) {
       const { table } = shapeOverview(BUCKETS, PERIODS, "cost", dimension);
@@ -54,6 +63,7 @@ describe("shapeOverview", () => {
 
 describe("axisTicks", () => {
   it("covers the largest value in at most five round steps", () => {
+    expect(axisTicks(4)).toEqual([0, 1, 2, 3, 4]);
     expect(axisTicks(16)).toEqual([0, 5, 10, 15, 20]);
     expect(axisTicks(1000)).toEqual([0, 250, 500, 750, 1000]);
     expect(axisTicks(0.3)).toEqual([0, 0.1, 0.2, 0.3]);
