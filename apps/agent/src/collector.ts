@@ -341,6 +341,10 @@ export class AgentCollector {
     const untilMs = ceilToUtcHourMs(nowMs);
     const isFreshInstall = !state.backfilledAt;
 
+    if (isFreshInstall && options?.relabelDays !== undefined) {
+      throw new Error("This agent has not synced yet, so it has nothing to relabel; run it once without --relabel-days first.");
+    }
+
     if (isFreshInstall || options?.forceBackfillDays !== undefined) {
       return this.runInitialBackfill(
         state.machineId,

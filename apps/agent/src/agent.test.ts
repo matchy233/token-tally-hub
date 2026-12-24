@@ -558,6 +558,10 @@ describe("Agent uploads for the Hub's Usage screen", () => {
       return { collector, stateStore };
     };
 
+    // Without a first sync there is nothing to label, and its upload would replace stored hours.
+    await expect(freshCollector().collector.collectOnce({ relabelDays: 30 })).rejects.toThrow("has not synced yet");
+    expect(stored).toHaveLength(0);
+
     const recovered = freshCollector();
     expect((await recovered.collector.collectOnce()).rejectedUploads).toBe(0);
     expect(stored.map((p) => p.seq)).toEqual([41, 42]);
