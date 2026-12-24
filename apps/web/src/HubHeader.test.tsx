@@ -13,7 +13,6 @@ describe("HubHeader", () => {
         compact={false}
         settings={{ hubUrl: "", readToken: "", theme: "light" }}
         onUpdateSettings={() => {}}
-        onOpenWidget={() => {}}
       />,
     );
 
@@ -25,8 +24,7 @@ describe("HubHeader", () => {
     expect(html).toContain('aria-label="Light theme"');
     expect(html).toContain('aria-checked="true" aria-label="Light theme"');
     expect(html).toContain('aria-checked="false" aria-label="Dark theme"');
-    expect(html).toContain('href="/widget"');
-    expect(html).toContain("Widget");
+    expect(html).not.toContain("/widget");
   });
 
   it("hides secondary button labels on compact viewports while keeping icon controls accessible", () => {
@@ -38,14 +36,13 @@ describe("HubHeader", () => {
         compact={true}
         settings={{ hubUrl: "", readToken: "", theme: "dark" }}
         onUpdateSettings={() => {}}
-        onOpenWidget={() => {}}
       />,
     );
 
     expect(html).toContain('data-compact="true"');
     expect(html).toContain(`by ${AUTHOR_NAME}`);
     expect(html).toContain('aria-checked="true" aria-label="Dark theme"');
-    expect(html).toContain('aria-label="Open widget view"');
+    expect(html).toContain('aria-label="Hub connection settings"');
     expect(html).not.toContain('class="tt-theme-label"');
   });
 });

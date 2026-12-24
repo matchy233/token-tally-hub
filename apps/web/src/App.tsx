@@ -120,7 +120,6 @@ export function App() {
         theme={theme}
         settings={settings}
         onUpdateSettings={updateSettings}
-        onOpenWidget={() => navigate("/widget")}
       >
         {(hub) => <Page theme={theme} {...hub} />}
       </HubShell>

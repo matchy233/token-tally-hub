@@ -198,7 +198,6 @@ export interface HubHeaderProps {
   readonly compact: boolean;
   readonly settings: WebSettings;
   readonly onUpdateSettings: (next: WebSettings) => void;
-  readonly onOpenWidget: () => void;
 }
 
 export function HubHeader({
@@ -208,7 +207,6 @@ export function HubHeader({
   compact,
   settings,
   onUpdateSettings,
-  onOpenWidget,
 }: HubHeaderProps) {
   const [settingsOpen, setSettingsOpen] = useState(false);
 
@@ -259,21 +257,6 @@ export function HubHeader({
             preference={settings.theme}
             onChange={(nextTheme) => onUpdateSettings({ ...settings, theme: nextTheme })}
           />
-
-          <a
-            href="/widget"
-            className="tt-btn tt-header-btn"
-            title="Open embeddable widget view (/widget)"
-            aria-label={compact ? "Open widget view" : undefined}
-            onClick={(event) => {
-              if (!isPlainLeftClick(event)) return;
-              event.preventDefault();
-              onOpenWidget();
-            }}
-          >
-            <Icon name="LayoutGrid" size={14} color={theme.colors.foregroundMuted} />
-            {!compact ? <span>Widget</span> : null}
-          </a>
 
           <button
             type="button"
