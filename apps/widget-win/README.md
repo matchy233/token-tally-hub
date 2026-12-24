@@ -19,10 +19,13 @@ Because it runs as a first-class BeWidgets plugin:
 
 This project is compiled as an unpackaged WinUI 3 app (`.NET 8 SDK` is required to build; runtimes alone cannot compile).
 
-1. Install **.NET 8 SDK**:
+1. Install the **.NET 8 SDK** pinned in `apps/widget-win/mise.toml`:
    ```powershell
-   winget install Microsoft.DotNet.SDK.8
+   cd apps/widget-win
+   mise trust
+   mise install
    ```
+   Without mise, `winget install Microsoft.DotNet.SDK.8` works too; drop the `mise exec --` prefix below.
 2. Ensure **Windows App SDK 1.7 Runtime** and **WebView2 Runtime** are installed (usually already present on Windows 11 and required by BeWidgets itself).
 3. Install **BeWidgets** from Microsoft Store.
 
@@ -30,12 +33,11 @@ This project is compiled as an unpackaged WinUI 3 app (`.NET 8 SDK` is required 
 
 ```powershell
 cd apps/widget-win
-dotnet restore
-dotnet build -c Release -p:Platform=x64
+mise exec -- dotnet build -c Release -p:Platform=x64
 ```
 
 The unpackaged output will be in:
-`apps/widget-win/bin/x64/Release/net8.0-windows10.0.22621.0/win-x64/TokenTallyWidget.exe`
+`apps/widget-win/bin/x64/Release/net8.0-windows10.0.22621.0/TokenTallyWidget.exe`
 (alongside `Metadata.json` and WinUI dependencies).
 
 > **Tip**: Whenever you edit `Metadata.json`, delete `apps/widget-win/bin` before rebuilding so BeWidgets picks up the updated metadata cleanly.
