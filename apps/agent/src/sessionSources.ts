@@ -5,14 +5,14 @@ import { DatabaseSync } from "node:sqlite";
 import { pipeline } from "node:stream";
 import * as NodeZlib from "node:zlib";
 import { agentDirectoryFile, claudeHomes, codexDirectories, pluginDataDir } from "paseo-token-tally/core";
-import { sourceAgentId, type LabelledSource } from "@token-tally/protocol";
+import { isSourceAgent, sourceAgentId, type LabelledSource } from "@token-tally/protocol";
 import { z } from "zod";
 
 const READ_CONCURRENCY = 16;
 const MAX_PARENT_HOPS = 32;
 
 const SavedDirectory = z.object({ version: z.literal(1), entries: z.array(z.unknown()) });
-const SavedEntry = z.tuple([z.string().min(1), z.looseObject({ projectRoot: z.string().min(1) })]);
+const SavedEntry = z.tuple([z.string().min(1), z.looseObject({ id: z.string(), projectRoot: z.string().min(1) })]);
 type SavedEntry = z.infer<typeof SavedEntry>;
 
 const SessionRow = z.object({ session_id: z.string().min(1), cwd: z.string().min(1) });
@@ -176,6 +176,8 @@ export class SessionSources {
   /** Headers never change once written; a file without one is read again when it grows. */
   private readonly headers = new Map<string, { readonly header: SessionHeader | null; readonly size: number }>();
   private written = "";
+  /** Labels given before, for transcripts deleted since: the usage service still counts those. */
+  private labelled: Map<string, SavedEntry[1]> | null = null;
 
   constructor(options: { readonly home: string; readonly environment: NodeJS.ProcessEnv; readonly dataDir: string }) {
     this.home = options.home;
@@ -185,7 +187,8 @@ export class SessionSources {
   }
 
   async refresh(): Promise<void> {
-    const saved = await this.readSavedDirectory();
+    const saved = await this.readDirectory(agentDirectoryFile(pluginDataDir(this.environment, this.home)));
+    this.labelled ??= new Map([...(await this.readDirectory(this.file))].filter(([, agent]) => isSourceAgent(agent.id)));
     const paseoSessions = this.readPaseoSessions();
     const headers = await this.readHeaders();
     const isManaged = await this.managedFolderTest();
@@ -193,12 +196,12 @@ export class SessionSources {
       (root) => NodePath.relative(root, this.home) !== "" && NodeFSSync.existsSync(root),
     );
 
-    const entries: Array<[string, unknown]> = [...saved];
+    const labelled = new Map([...this.labelled].filter(([id]) => !saved.has(id) && !headers.has(id)));
     const add = (sessionId: string, source: LabelledSource, cwd: string) => {
       const id = sourceAgentId(source);
       const projectRoot = this.projectRoot(cwd, roots);
       // A folder someone ran a command in must not become the project of the sessions below it.
-      entries.push([sessionId, { id, provider: source, cwd, projectRoot, sharesRoot: false }]);
+      labelled.set(sessionId, { id, provider: source, cwd, projectRoot, sharesRoot: false });
     };
     for (const header of headers.values()) {
       if (saved.has(header.sessionId)) continue;
@@ -209,7 +212,8 @@ export class SessionSources {
     for (const [sessionId, cwd] of paseoSessions) {
       if (!saved.has(sessionId) && !headers.has(sessionId)) add(sessionId, "paseo", cwd);
     }
-    await this.write(JSON.stringify({ version: 1, entries }));
+    this.labelled = labelled;
+    await this.write(JSON.stringify({ version: 1, entries: [...saved, ...labelled] }));
   }
 
   /** Null when the session's own agent is already known, or nothing tells where it came from. */
@@ -240,9 +244,8 @@ export class SessionSources {
     return roots.filter((root) => isWithin(root, cwd)).sort((a, b) => b.length - a.length)[0] ?? cwd;
   }
 
-  private async readSavedDirectory(): Promise<Map<string, SavedEntry[1]>> {
-    const text = await readText(agentDirectoryFile(pluginDataDir(this.environment, this.home)));
-    const parsed = SavedDirectory.safeParse(parseJson(text));
+  private async readDirectory(file: string): Promise<Map<string, SavedEntry[1]>> {
+    const parsed = SavedDirectory.safeParse(parseJson(await readText(file)));
     return new Map(
       (parsed.data?.entries ?? []).flatMap((entry) => {
         const agent = SavedEntry.safeParse(entry).data;

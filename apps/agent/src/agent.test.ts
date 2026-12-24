@@ -1181,5 +1181,15 @@ describe("Usage sources", () => {
       codexServer: [null, "dir:app", false],
     });
     expect(Object.keys(payload.agents ?? {}).sort()).toEqual(["ag-1", "ag-2"]);
+
+    NodeFS.rmSync(NodePath.join(home, ".claude/projects/p/c-t3.jsonl"));
+    const restarted = new AgentCollector({
+      hubClient: hub, stateStore: new AgentStateStore(dataDir, "test-pc"), dataDir, home, environment,
+      readUsageReports: async () => null,
+      now: () => Date.parse("2026-12-19T18:20:30.000Z"),
+    });
+    await restarted.collectOnce();
+    const after = sent.at(-1)!.usageBuckets.filter((b) => b.agent === "source:t3-code");
+    expect(after.map((b) => b.totals.uncachedInputTokens)).toEqual([10]);
   });
 });
