@@ -472,6 +472,21 @@ describe("HubStore correctness (P1-1..P1-4, P2-1)", () => {
     expect(dashAfter.dedupeNotes).toHaveLength(0);
   });
 
+  it("limits a one-machine dashboard to that machine's projects", () => {
+    const store = openStore();
+    const nowMs = Date.parse("2026-12-19T20:00:00.000Z");
+    for (const machineId of ["alpha", "beta"]) {
+      const project = { name: machineId, root: null, remote: null, sessions: 1 };
+      store.ingest(makeIngest({ machineId, projects: { [`dir:${machineId}`]: project } }), nowMs);
+    }
+
+    const one = store.queryDashboard({ range: "7d", tz: "UTC", quotaDays: 30, machineId: "alpha" }, nowMs);
+    expect(Object.keys(one.summary.projects ?? {})).toEqual(["dir:alpha"]);
+
+    const all = store.queryDashboard({ range: "7d", tz: "UTC", quotaDays: 30 }, nowMs);
+    expect(Object.keys(all.summary.projects ?? {}).sort()).toEqual(["dir:alpha", "dir:beta"]);
+  });
+
   it("coordinates leases and detects credit_redeemed quota resets (P1-4)", () => {
     const store = openStore();
     const t0 = Date.parse("2026-12-19T12:00:00.000Z");

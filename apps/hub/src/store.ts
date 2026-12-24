@@ -1659,7 +1659,7 @@ export class HubStore {
     const rawUsage = this.loadUsageRows(sinceMs, untilMs, query.machineId, query.provider);
     const rawActivity = this.loadActivityRows(sinceMs, untilMs, query.machineId, query.provider);
     const rawSources = this.loadSources();
-    const rawProjects = this.loadProjects();
+    const rawProjects = this.loadProjects(query.machineId);
 
     const mergedProjects: Record<string, UsageProject> = {};
     const projectsByMachine = new Map<string, Record<string, UsageProject>>();
