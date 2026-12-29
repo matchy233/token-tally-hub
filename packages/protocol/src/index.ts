@@ -8,6 +8,7 @@ import {
   QuotaBarPoint,
   QuotaHistoryInput,
   QuotaHistoryOutput,
+  QuotaProvider,
   QuotaResetEvent,
   QuotaResetReason,
   QuotaSnapshotInput,
@@ -32,6 +33,7 @@ export {
   QuotaBarPoint,
   QuotaHistoryInput,
   QuotaHistoryOutput,
+  QuotaProvider,
   QuotaResetEvent,
   QuotaResetReason,
   QuotaSnapshotInput,
@@ -587,7 +589,7 @@ export function sanitizeProjectKey(key: string): string {
   return key;
 }
 
-export function isGenericQuotaAccountKey(provider: UsageProvider, accountKey: string): boolean {
+export function isGenericQuotaAccountKey(provider: QuotaProvider, accountKey: string): boolean {
   const key = accountKey.trim().toLowerCase();
   return (
     key === provider ||
@@ -600,9 +602,9 @@ export function isGenericQuotaAccountKey(provider: UsageProvider, accountKey: st
 /** Drops stale generic fallback series for any provider that already has named accounts. */
 export function filterSupersededGenericQuotaSeries(
   series: readonly QuotaWindowSeries[],
-  coveredProviders?: ReadonlySet<UsageProvider>,
+  coveredProviders?: ReadonlySet<QuotaProvider>,
 ): QuotaWindowSeries[] {
-  const namedProviders = new Set<UsageProvider>(coveredProviders);
+  const namedProviders = new Set<QuotaProvider>(coveredProviders);
   for (const entry of series) {
     if (entry.currentRemainingPct !== null && !isGenericQuotaAccountKey(entry.provider, entry.accountKey)) {
       namedProviders.add(entry.provider);

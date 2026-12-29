@@ -3,8 +3,8 @@ import {
   filterSupersededGenericQuotaSeries,
   type LimitsReading as HubLimitsReading,
   type MachinesPayload,
+  type QuotaProvider,
   type QuotaWindowSeries,
-  type UsageProvider,
 } from "@token-tally/protocol";
 import { knownProvider } from "paseo-token-tally/contracts";
 import type {
@@ -21,7 +21,7 @@ const readOnly = (): Promise<never> => Promise.reject(new Error(READ_ONLY));
 const READ_ONLY_SETTINGS: SettingsTransport = { read: readOnly, write: readOnly, reset: readOnly };
 
 // Sync: paseo-token-tally/client/{claudeLogins,antigravityLogins}.ts use "Claude" / "Antigravity".
-const PROVIDER_LABELS: Record<UsageProvider, string> = {
+const PROVIDER_LABELS: Record<QuotaProvider, string> = {
   codex: "Codex",
   claude: "Claude",
   grok: "Grok Build",
@@ -33,6 +33,7 @@ const PROVIDER_LABELS: Record<UsageProvider, string> = {
   copilot: "GitHub Copilot",
   omp: "OMP",
   kilo: "Kilo Code",
+  "mistral-vibe": "Mistral Vibe",
 };
 
 function retentionSettings(retentionDays: number): SettingsTransport {
@@ -121,7 +122,7 @@ export function mergeLimitsReadings(
   nowMs: number,
 ): LimitsReading {
   const covered = liveAccountKeys(live);
-  const liveProviders = new Set<UsageProvider>();
+  const liveProviders = new Set<QuotaProvider>();
   for (const reading of live) {
     const provider = knownProvider(reading.providerId);
     if (provider !== null) liveProviders.add(provider);

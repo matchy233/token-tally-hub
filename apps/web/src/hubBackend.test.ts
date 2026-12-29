@@ -281,6 +281,16 @@ describe("hubUsageBackend", () => {
           },
           {
             ...seriesBase,
+            provider: "mistral-vibe",
+            accountKey: "vibe@example.com",
+            accountLabel: "vibe@example.com",
+            windowId: "weekly",
+            windowLabel: "Weekly",
+            currentRemainingPct: 74,
+            historyThroughMs: Date.parse("2026-12-23T18:48:53.000Z"),
+          },
+          {
+            ...seriesBase,
             provider: "codex",
             accountKey: "codex-passive",
             accountLabel: "Codex",
@@ -297,6 +307,7 @@ describe("hubUsageBackend", () => {
     const reading = await hubUsageBackend(client, listed).readLimits!();
     expect(reading.providers.map((p) => [p.providerId, p.displayName])).toEqual([
       ["antigravity", "Antigravity (alice@example.com)"],
+      ["mistral-vibe", "Mistral Vibe (vibe@example.com)"],
       ["codex", "Codex"],
     ]);
   });
