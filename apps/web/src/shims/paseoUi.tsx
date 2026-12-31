@@ -258,8 +258,8 @@ function ModalBase({ open, onOpenChange, title, icon, children }: ModalProps) {
         position: "fixed",
         inset: 0,
         zIndex: 1000,
-        backgroundColor: "rgba(0, 0, 0, 0.55)",
-        backdropFilter: "blur(6px)",
+        backgroundColor: "color-mix(in srgb, var(--tt-surface-0) var(--tt-dialog-backdrop), transparent)",
+        backdropFilter: "blur(4px)",
         display: "flex",
         alignItems: "center",
         justifyContent: "center",
@@ -280,12 +280,11 @@ function ModalBase({ open, onOpenChange, title, icon, children }: ModalProps) {
           overflow: "hidden",
           outline: "none",
           borderRadius: 16,
-          border: "1px solid var(--tt-border)",
-          backgroundColor: "color-mix(in srgb, var(--tt-surface-1) 92%, transparent)",
-          backdropFilter: "blur(18px)",
+          border: "1px solid color-mix(in srgb, var(--tt-fg) 10%, transparent)",
+          backgroundColor: "var(--tt-surface-0)",
           color: "var(--tt-fg)",
           padding: 20,
-          boxShadow: "0 20px 50px rgba(0, 0, 0, 0.35)",
+          boxShadow: "var(--tt-dialog-shadow)",
         }}
       >
         {title ? (

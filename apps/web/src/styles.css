@@ -16,6 +16,9 @@
   --tt-scrollbar: #3c3452;
   --tt-brand-tint: #433765;
   --tt-brand-fg: #e1d5ff;
+  /* Sync: paseo-token-tally/client/surfaces.ts, which draws the dialogs of a wide window. */
+  --tt-dialog-backdrop: 64%;
+  --tt-dialog-shadow: inset 0 1px rgba(255, 255, 255, 0.04), 0 24px 72px -20px rgba(0, 0, 0, 0.9);
   accent-color: var(--tt-accent);
   caret-color: var(--tt-accent);
   scrollbar-color: var(--tt-scrollbar) transparent;
@@ -30,6 +33,8 @@
   --tt-scrollbar: #d0cad8;
   --tt-brand-tint: #e1d5ff;
   --tt-brand-fg: #581fb0;
+  --tt-dialog-backdrop: 60%;
+  --tt-dialog-shadow: 0 24px 64px -24px rgba(0, 0, 0, 0.65);
 }
 
 ::selection {
