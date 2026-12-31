@@ -10,7 +10,7 @@
     "typecheck": "tsc -p tsconfig.json"
   },
   "dependencies": {
-    "paseo-token-tally": "0.7.1",
+    "paseo-token-tally": "0.7.2",
     "zod": "4.6.7"
   }
 }

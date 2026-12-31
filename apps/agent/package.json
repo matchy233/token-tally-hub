@@ -14,7 +14,7 @@
   "dependencies": {
     "@token-tally/hub-client": "workspace:*",
     "@token-tally/protocol": "workspace:*",
-    "paseo-token-tally": "0.7.1",
+    "paseo-token-tally": "0.7.2",
     "zod": "4.6.7"
   }
 }
